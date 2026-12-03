@@ -1,0 +1,188 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { BrowserManager } from '../src/host/browser.js'
+import { pollPage } from '../src/host/page-data.js'
+
+async function fixtureWeb(load) {
+  const core = '@deepseek-ai/dsh-client-modules'
+  const fixture = 'moyu-test-services'
+  const plugin = 'dsh-douyin-moyu'
+  const shortcuts = '@deepseek-ai/dsh-client-shortcuts'
+  const frontend = join(dirname(load.resolve('@deepseek-ai/dsh-web-frontend/package.json')), 'dist')
+  const files = new Map()
+  const entries = [core, fixture, shortcuts, plugin].map(id => ({ id, url: '/plugins/??' + id + '/client.js&rev=test', rev: 'test' }))
+  const graph = { rev: 'test', entries, batches: entries.map((row, i) => ({ url: row.url, rev: 'test',
+    phase: i === 0 ? 'bootstrap' : 'application', entries: [row.id] })) }
+  const injections = load(core).bootInjections(graph).map(row => {
+    if (row.kind === 'script') return '<script>' + row.text + '</script>'
+    if (row.kind === 'script-src') return '<script src="' + row.src + '"></script>'
+    if (row.kind === 'global') return '<script>window[' + JSON.stringify(row.name) + ']=' + JSON.stringify(row.value) + '</script>'
+    return ''
+  }).join('')
+  const html = await readFile(join(frontend, 'index.html'), 'utf8')
+  files.set('/', ['text/html', html.replace('<head>', '<head>' + injections)])
+  for (const asset of html.matchAll(/(?:src|href)="\.\/(assets\/[\w.-]+\.(js|css))"/g)) {
+    files.set('/' + asset[1], [asset[2] === 'js' ? 'text/javascript' : 'text/css', await readFile(join(frontend, asset[1]))])
+  }
+  const fromTest = path => readFile(new URL(path, import.meta.url))
+  for (const [i, data] of [await readFile(load.resolve(core + '/client')), await fromTest('./fixtures/client-services.js'),
+    await readFile(load.resolve(shortcuts + '/client')), await fromTest('../src/client/index.js')].entries()) files.set(entries[i].url, ['text/javascript', data])
+  for (const chunk of ['client.model.js', 'client.ui.js', 'client.player.js', 'client.settings.js']) {
+    files.set('/plugins/' + plugin + '/' + chunk + '?rev=test', ['text/javascript', await fromTest('../src/client/' + chunk)])
+  }
+  const video = await fromTest('./fixtures/portrait.webm')
+  return createServer((req, res) => {
+    if (/^\/media\/a+11$/.test(req.url)) {
+      const start = Number(/^bytes=(\d+)-/.exec(req.headers.range || '')?.[1] || 0)
+      if (start >= video.length) { res.writeHead(416); return res.end() }
+      const partial = !!req.headers.range
+      res.writeHead(partial ? 206 : 200, { 'content-type': 'video/webm', 'accept-ranges': 'bytes', 'content-length': video.length - start,
+        ...(partial ? { 'content-range': 'bytes ' + start + '-' + (video.length - 1) + '/' + video.length } : {}) })
+      return res.end(video.subarray(start))
+    }
+    const file = files.get(req.url)
+    res.writeHead(file ? 200 : 404, { 'content-type': file?.[0] || 'text/plain' })
+    res.end(file?.[1])
+  })
+}
+
+test('packaged DSH Web kernel loads the Client chunks and real Chrome plays, pauses, hides and falls back', {
+  skip: !process.env.MOYU_DSH_PACKAGE_JSON || process.env.MOYU_TEST_CHROME !== '1', timeout: 45_000,
+}, async () => {
+  const load = createRequire(process.env.MOYU_DSH_PACKAGE_JSON)
+  const server = await fixtureWeb(load)
+  const dir = await mkdtemp(join(tmpdir(), 'moyu-client-e2e-'))
+  const browser = new BrowserManager({ dataDir: dir })
+  try {
+    await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+    await browser.run((running, signal) => running.withPage(async page => {
+      await running.connection.send('Target.activateTarget', { targetId: page.targetId }, { signal })
+      await page.navigate('http://127.0.0.1:' + server.address().port, signal)
+      const evaluate = code => page.evaluate(code, signal)
+      const until = async code => {
+        if (!await pollPage(page, code, signal, 4500)) {
+          assert.fail('Expected ' + code + '; visible text: ' + (await evaluate('document.body.innerText')).slice(0, 1000))
+        }
+      }
+      const clickText = label => evaluate('Array.from(document.querySelectorAll("button")).find(b => b.textContent === ' + JSON.stringify(label) + ').click()')
+      const clickLabel = label => evaluate('document.querySelector(' + JSON.stringify('button[aria-label="' + label + '"]') + ').click()')
+      const video = 'document.querySelector("video")'
+      await until('document.querySelector(".dmy") && document.body.innerText.includes("扫码登录")')
+      await clickText('扫码登录')
+      await until('document.body.innerText.includes("已打开抖音登录窗口")')
+      await evaluate('moyuFixture.login(); moyuFixture.missFeed()')
+      await clickText('检查登录状态')
+      await until('document.querySelector(".dmy-diagnostics summary")?.textContent === "读取诊断"')
+      await evaluate('document.querySelector(".dmy-diagnostics summary").click()')
+      await until('document.querySelector(".dmy-diagnostics").innerText.includes("/aweme/v1/web/fixture/")')
+      await clickText('转入后台并重试推荐')
+      await until(video + '?.readyState >= 2')
+      const dimensions = await evaluate('document.querySelector("video").getBoundingClientRect().toJSON()')
+      assert.ok(dimensions.width > 100 && dimensions.height > 180)
+      assert.ok(Math.abs(dimensions.width / dimensions.height - 9 / 16) < 0.01)
+      assert.equal(await evaluate('moyuFixture.trace.filter(r => r[1] === "douyin-moyu/browser/background").length'), 1)
+      assert.equal(await evaluate(video + '.paused'), true)
+      await evaluate('moyuFixture.session("mine",{running:true})')
+      await until(video + '.currentTime > 0 && !' + video + '.paused')
+      await evaluate('moyuFixture.session("mine",{running:true,pendingInteraction:{kind:"approval"}})')
+      await until(video + '.paused')
+      await evaluate('moyuFixture.session("mine",{running:true})')
+      await until('!' + video + '.paused')
+      await clickLabel('暂停')
+      await evaluate('moyuFixture.session("mine",{running:false})')
+      await evaluate('moyuFixture.session("mine",{running:true})')
+      await until(video + '.paused')
+      await clickLabel('播放')
+      await until('!' + video + '.paused')
+      const key = await evaluate('document.querySelector("button[aria-keyshortcuts]")?.getAttribute("aria-keyshortcuts")')
+      if (await evaluate('navigator.platform.toLowerCase().includes("linux")') && !key) await clickLabel('隐藏画面并静音')
+      else {
+        assert.ok(key, 'DSH must expose the effective shortcut')
+        const modifiers = (key.includes('Meta') ? 4 : 2) | 8
+        const keypress = { modifiers, key: 'M', code: 'KeyM', windowsVirtualKeyCode: 77 }
+        await page.send('Input.dispatchKeyEvent', { ...keypress, type: 'keyDown' }, signal)
+        await page.send('Input.dispatchKeyEvent', { ...keypress, type: 'keyUp' }, signal)
+      }
+      await until(video + '.muted && ' + video + '.paused && !' + video + '.getClientRects().length')
+      assert.equal(await evaluate('document.querySelector("#chip").innerText'), '已暂停')
+      await clickText('恢复画面')
+      await until('!' + video + '.paused')
+      await evaluate('moyuFixture.visible(false)')
+      await until(video + '.paused')
+      await evaluate('moyuFixture.visible(true)')
+      await until('!' + video + '.paused')
+      await clickText('让大飞鱼看这条')
+      await until('document.body.innerText.includes("已排入当前会话")')
+      const share = await evaluate('moyuFixture.prompts[0]')
+      assert.equal(share.sessionId, 'mine')
+      assert.equal(share.mode, 'queue')
+      assert.equal(share.content[1].type, 'image')
+      assert.ok(share.content[1].data.startsWith('/9j/'))
+      assert.match(share.content[0].text, /这是一条热评/)
+      assert.equal(await evaluate('moyuFixture.trace.filter(r => r[1] === "douyin-moyu/history/watch").length'), 1)
+      await clickText('热评')
+      await until('document.querySelector("[role=dialog]")?.innerText.includes("这是一条热评")')
+      await clickLabel('关闭热评')
+      assert.equal(await evaluate('document.activeElement.textContent'), '热评')
+      assert.equal(await evaluate('document.querySelector(".dmy").scrollWidth <= document.querySelector(".dmy").clientWidth'), true)
+      await evaluate('document.querySelector(".dmy").focus()')
+      await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowDown', code: 'ArrowDown' }, signal)
+      await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowDown', code: 'ArrowDown' }, signal)
+      await until('document.querySelector(".dmy-link")?.href === "https://www.douyin.com/video/22"')
+      assert.equal(await evaluate('document.querySelector(".dmy-link").target'), '_blank')
+      await evaluate('moyuFixture.recommend("11")')
+      await until('document.body.innerText.includes("大飞鱼推荐")')
+      assert.equal(await evaluate('document.querySelector(".dmy-link").href'), 'https://www.douyin.com/video/22')
+      await clickText('观看')
+      await until(video + '?.readyState >= 2 && !' + video + '.paused')
+      await evaluate('moyuFixture.challenge()')
+      await clickText('热评')
+      await until('document.body.innerText.includes("抖音需要安全验证") && !document.querySelector("video")')
+      assert.ok(await evaluate('document.querySelector(".dmy-content").innerText.includes("可见验证控件 · #captcha_container")'))
+      await clickText('打开浏览器窗口验证')
+      await until('document.body.innerText.includes("已完成，继续读取")')
+      await clickText('已完成，继续读取')
+      await until('document.querySelector("[role=dialog]")?.innerText.includes("这是一条热评")')
+      await clickLabel('关闭热评')
+      await evaluate('moyuFixture.challenge()')
+      await clickText('热评')
+      await until('document.body.innerText.includes("抖音需要安全验证")')
+      await clickText('打开浏览器窗口验证')
+      await until('document.body.innerText.includes("已完成，继续读取")')
+      await evaluate('moyuFixture.settings()')
+      await until('document.querySelector(".dmy-settings")?.innerText.includes("/fixture/private/chrome-profile")')
+      await until('document.querySelector(".dmy-settings").innerText.includes("已完成，继续读取")')
+      await evaluate('Array.from(document.querySelectorAll(".dmy-settings button")).find(b => b.textContent === "已完成，继续读取").click()')
+      await until('document.querySelector("[role=dialog]")?.innerText.includes("这是一条热评") && !document.querySelector(".dmy-content").innerText.includes("抖音需要安全验证")')
+      await clickLabel('关闭热评')
+      assert.equal(await evaluate('document.querySelector("[name=allowInteractions]").checked'), false)
+      await evaluate('document.querySelector("[name=companionDefault]").click()')
+      await clickText('保存设置')
+      await until('document.querySelector(".dmy-settings").innerText.includes("设置已保存")')
+      assert.deepEqual(await evaluate('moyuFixture.saves[0]'), { ops: [{ op: 'set', path: ['companionDefault'], value: false }], revision: 1 })
+      await evaluate('moyuFixture.conflict(); document.querySelector("[name=allowInteractions]").click()')
+      await clickText('保存设置')
+      await until('document.querySelector(".dmy-settings").innerText.includes("保存未生效")')
+      assert.equal(await evaluate('document.querySelector("[name=allowInteractions]").checked'), false)
+      await clickText('导出偏好')
+      await until('document.querySelector(".dmy-settings").innerText.includes("已处理的偏好项 · 2")')
+      await clickText('恢复偏好')
+      await until('document.querySelector(".dmy-settings").innerText.includes("已处理的偏好项 · 1")')
+      await clickText('检查登录状态')
+      await until('document.querySelector(".dmy-settings").innerText.includes("已登录")')
+      await evaluate('moyuFixture.closeSettings()')
+      assert.ok(await evaluate('moyuFixture.trace.every(row => row[0] === "/api" && row[1].startsWith("douyin-moyu/"))'))
+    }, signal))
+  } finally {
+    await browser.dispose()
+    const closed = new Promise(resolve => server.close(resolve))
+    server.closeAllConnections()
+    await closed
+    await rm(dir, { recursive: true, force: true })
+  }
+})
