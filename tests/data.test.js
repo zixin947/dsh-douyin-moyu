@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { getComments, getFeed, parseComments, parseFeed, searchVideos, videoDetail } from '../src/host/douyin.js'
 import { parseSelf } from '../src/host/auth.js'
+import { parseDanmaku } from '../src/host/danmaku.js'
 import { ORIGIN, readPageData } from '../src/host/page-data.js'
 import { MAX_JSON_BYTES, RESOURCE_BUFFER_BYTES } from '../src/host/read-limits.js'
 import { hydratedFeed } from '../src/host/feed-page.js'
@@ -316,4 +317,13 @@ test('on a retained tab, wait for the current business response before accepting
     assert.deepEqual(e.reason, { source: 'response', match: '/aweme/v1/web/feed' })
     return true
   })
+})
+
+test('native danmaku are bound to the requested video, deduplicated and limited to display data', () => {
+  const row = { item_id: '123', danmaku_id: 'more-than-a-safe-integer', text: ' 官方弹幕 ', offset_time: 12, user_id: 'private' }
+  const result = parseDanmaku({ status_code: 0, danmaku_list: [row, row, { ...row, danmaku_id: 'ad', is_ad: true },
+    { ...row, danmaku_id: 'other', item_id: '321' }, { ...row, danmaku_id: 'first', offset_time: 0, text: '先出现' }] }, '123', 20)
+  assert.deepEqual(result, [{ id: 'first', text: '先出现', offsetMs: 0 }, { id: row.danmaku_id, text: '官方弹幕', offsetMs: 12 }])
+  assert.deepEqual(parseDanmaku({ status_code: 0, danmaku_list: [] }, '123', 1), [])
+  assert.equal(parseDanmaku({ status_code: 1, danmaku_list: [] }, '123', 1), null)
 })

@@ -63,6 +63,17 @@ function untilAbort(work, signal) {
   })
 }
 
+export async function showBrowserPage(browser, page, signal) {
+  if (browser.startedMinimized) {
+    const { windowId, bounds } = await browser.connection.send('Browser.getWindowForTarget', { targetId: page.targetId }, { signal })
+    if (bounds?.windowState === 'minimized') {
+      await browser.connection.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } }, { signal })
+    }
+    browser.startedMinimized = false
+  }
+  await browser.connection.send('Target.activateTarget', { targetId: page.targetId }, { signal })
+}
+
 class RunningBrowser {
   #closing
 
@@ -102,13 +113,14 @@ class RunningBrowser {
       }
     }
     await this.watchPage.navigate(url, signal)
-    await this.connection.send('Target.activateTarget', { targetId: this.watchPage.targetId }, { signal })
+    await showBrowserPage(this, this.watchPage, signal)
     return { mode: this.mode }
   }
 
-  async withPage(operation, signal, { decodeVideo = false, activeInHeadless = false } = {}) {
+  async withPage(operation, signal, { decodeVideo = false, activeInHeadless = false, primaryInWindow = false } = {}) {
     // Once a target is created we must learn its id even if the caller cancels.
     signal?.throwIfAborted()
+    if (primaryInWindow && this.mode === 'headed') return operation(await this.primaryPage(signal))
     if (decodeVideo && this.mode !== 'headless') {
       throw new MoyuError('frame-needs-background', '扫码窗口仍然打开。转入后台后可抽取视频画面。')
     }
@@ -132,10 +144,12 @@ class RunningBrowser {
   }
 
   async #stop() {
-    if (!this.connection.signal.aborted) {
+    const wasConnected = !this.connection.signal.aborted
+    if (wasConnected) {
       await this.connection.send('Browser.close', {}, { timeoutMs: 1500 }).catch(() => {})
     }
-    if (!await hasExited(this.exit, this.connection.signal.aborted ? 200 : 2500)) {
+    // Chrome normally closes the pipe before its profile writer and process exit.
+    if (!await hasExited(this.exit, wasConnected ? 6000 : 200)) {
       this.child.kill('SIGTERM')
       if (!await hasExited(this.exit, 1500)) {
         this.child.kill('SIGKILL')
@@ -146,7 +160,7 @@ class RunningBrowser {
   }
 }
 
-async function launch(config, mode, signal) {
+async function launch(config, mode, signal, resume) {
   const executable = await findExecutable(config)
   const dir = dataDirectory(config)
   const profile = join(dir, 'chrome-profile')
@@ -157,9 +171,11 @@ async function launch(config, mode, signal) {
   const child = spawn(executable, [
     '--user-data-dir=' + profile, '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check',
     '--no-proxy-server', '--disable-background-networking', '--disable-sync', '--disable-session-crashed-bubble',
+    ...(resume && mode === 'headed' ? ['--start-minimized'] : []),
     ...(mode === 'headless' ? ['--headless=new', '--mute-audio'] : ['--autoplay-policy=document-user-activation-required']), 'about:blank',
   ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], windowsHide: mode === 'headless' })
   const browser = new RunningBrowser(child, mode, executable)
+  browser.startedMinimized = resume && mode === 'headed'
   try {
     await browser.connection.send('Browser.getVersion', {}, { signal })
     return browser
@@ -180,9 +196,10 @@ export class BrowserManager {
   #configuredPath
   #lastDisconnect = null
 
-  constructor(config = {}, launchBrowser = launch) {
+  constructor(config = {}, launchBrowser = launch, startupMode = () => 'headless') {
     this.config = config
     this.launchBrowser = launchBrowser
+    this.startupMode = startupMode
   }
 
   get mode() {
@@ -214,7 +231,8 @@ export class BrowserManager {
     }
     signal.throwIfAborted()
     if (this.#browser) return this.#browser
-    const browser = await this.launchBrowser(this.config, mode || 'headless', signal)
+    const preferred = mode ?? await this.startupMode()
+    const browser = await this.launchBrowser(this.config, preferred, signal, !mode)
     this.#browser = browser
     this.#configuredPath = path
     const transport = browser.connection.signal

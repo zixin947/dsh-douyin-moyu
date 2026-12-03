@@ -120,6 +120,7 @@ window.__ModuleLoader__.load({
           auth: 'checking', authBusy: false, authError: null, loginOpen: false,
           verification: null, verifyBusy: false, verifyError: '', companionDefault: undefined,
           items: [], index: 0, feed: 'idle', feedError: null, feedDiagnostics: null, media: idleMedia(), comments: closedComments(),
+          danmaku: { status: 'idle', items: [] },
           share: 'idle', shareError: '', shareNote: '', historyError: false, push: null,
         }
       }
@@ -178,16 +179,21 @@ window.__ModuleLoader__.load({
       }
 
       clearFeed() {
-        for (const key of ['feed', 'media', 'comments', 'share']) this.cancel(key)
+        for (const key of ['feed', 'media', 'danmaku', 'comments', 'share']) this.cancel(key)
         this.view = null
         return { items: [], index: 0, feed: 'idle', feedError: null, feedDiagnostics: null, media: idleMedia(), comments: closedComments(),
-          share: 'idle', shareError: '', shareNote: '', historyError: false }
+          danmaku: { status: 'idle', items: [] }, share: 'idle', shareError: '', shareNote: '', historyError: false }
       }
 
       checkAuth() {
+        if (this.requests.has('auth') || this.state.verification) return
         return this.request('auth', 'auth/status', {}, { authBusy: true, authError: null }, value => {
           const auth = value?.status === 'authenticated' && value.loggedIn === true ? 'authenticated' :
             value?.status === 'login_required' ? 'login_required' : 'unknown'
+          if (auth === 'unknown' && this.state.auth === 'authenticated') {
+            this.update({ authBusy: false })
+            return
+          }
           const account = auth === 'authenticated' ? value.user?.id ?? null : null
           const reset = auth !== 'authenticated' || this.account !== account
           this.account = account
@@ -197,6 +203,7 @@ window.__ModuleLoader__.load({
           if (this.state.items.length === 0) void this.fetchFeed()
           else if (this.state.media.status === 'loading') void this.loadMedia()
         }, message => {
+          if (this.state.auth === 'authenticated') { this.update({ authBusy: false, authError: message }); return }
           this.account = null
           this.update({ ...this.clearFeed(), auth: 'unknown', authBusy: false, authError: message })
         })
@@ -229,6 +236,7 @@ window.__ModuleLoader__.load({
         if (key === 'feed' || (!key && !this.clip)) return this.fetchFeed()
         if (key === 'media') return this.loadMedia()
         if (key === 'comments' && this.state.comments.open) return this.showComments()
+        if (key === 'danmaku') this.update({ danmaku: { status: 'idle', items: [] } })
         // Site writes and sending messages require a fresh explicit action.
         if (key === 'share') this.update({ share: 'idle', shareError: '', shareNote: '' })
       }
@@ -280,11 +288,12 @@ window.__ModuleLoader__.load({
 
       select(index, items = this.state.items) {
         this.cancel('media')
+        this.cancel('danmaku')
         this.cancel('comments')
         this.cancel('share')
         this.view = { id: newId(), requestId: newId(), recorded: false, writing: false }
         this.update({ index, items, feed: 'ready', feedError: null, feedDiagnostics: null, media: idleMedia(), comments: closedComments(),
-          share: 'idle', shareError: '', shareNote: '', historyError: false })
+          danmaku: { status: 'idle', items: [] }, share: 'idle', shareError: '', shareNote: '', historyError: false })
         void this.loadMedia()
       }
 
@@ -334,6 +343,22 @@ window.__ModuleLoader__.load({
             if (!Array.isArray(result?.items)) throw new Error()
             this.update({ comments: { open: true, status: 'ready', items: result.items } })
           }, message => this.update({ comments: { open: true, status: 'error', items: [], message } }))
+      }
+
+      loadDanmaku() {
+        const awemeId = this.clip?.awemeId
+        if (!awemeId || this.state.media.status !== 'ready' || this.state.verification ||
+            this.requests.has('danmaku') || this.state.danmaku.status === 'ready') return
+        return this.request('danmaku', 'danmaku/list', { awemeId, limit: 32 },
+          { danmaku: { status: 'loading', items: [] } }, result => {
+            if (!Array.isArray(result?.items)) throw new Error()
+            this.update({ danmaku: { status: 'ready', source: result.source, items: result.items } })
+          }, () => this.update({ danmaku: { status: 'error', items: [] } }))
+      }
+
+      suspendDanmaku() {
+        this.cancel('danmaku')
+        if (this.state.danmaku.status === 'loading') this.update({ danmaku: { status: 'idle', items: [] } })
       }
 
       closeComments() {

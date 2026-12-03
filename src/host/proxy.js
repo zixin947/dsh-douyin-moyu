@@ -143,7 +143,11 @@ export class MediaProxy {
       return res.end(req.method === 'HEAD' ? undefined :
         '<!doctype html><meta charset="utf-8"><video muted playsinline preload="auto" src="/media/' + ticket + '"></video>')
     }
-    const headers = { 'accept-encoding': 'identity' }
+    const headers = {
+      'accept-encoding': 'identity',
+      referer: 'https://www.douyin.com/',
+      'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    }
     if (req.headers.range !== undefined) {
       if (!validRange(req.headers.range)) return end(res, 416)
       headers.range = req.headers.range

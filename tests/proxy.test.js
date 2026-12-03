@@ -73,7 +73,13 @@ test('loopback relay streams GET ranges, HEAD and 416 with only the intended hea
   assert.equal(range.headers.get('content-range'), 'bytes 2-4/5')
   assert.equal(range.headers.get('set-cookie'), null)
   assert.deepEqual(calls[0], { url: source, method: 'GET', credentials: 'omit',
-    headers: { 'accept-encoding': 'identity', range: 'bytes=2-4', 'if-range': '"v1"' } })
+    headers: {
+      'accept-encoding': 'identity',
+      referer: 'https://www.douyin.com/',
+      'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      range: 'bytes=2-4',
+      'if-range': '"v1"',
+    } })
   const head = await fetch(url, { method: 'HEAD' })
   assert.equal(head.status, 200)
   assert.equal(head.headers.get('content-length'), '5')

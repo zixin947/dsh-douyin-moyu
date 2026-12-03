@@ -434,3 +434,63 @@ test('completion in Settings clears the sidebar gate and resumes only the interr
   assert.equal(player.state.comments.status, 'ready')
   assert.deepEqual(calls, ['sidebar/updates', 'comments/list'])
 })
+
+test('login polling shares an in-flight check, and switching clips cancels stale danmaku without touching playback', async t => {
+  const pendingAuth = Promise.withResolvers(), first = Promise.withResolvers()
+  let checks = 0, firstSignal, loads = 0
+  const player = new model.Player(async (method, p, signal) => {
+    if (method === 'auth/status') { checks++; return pendingAuth.promise }
+    if (method === 'feed/list') return { items: [clip('11'), clip('22')] }
+    if (method === 'media/url') return ticket(p.awemeId)
+    if (method === 'danmaku/list') {
+      loads++
+      if (p.awemeId === '11') { firstSignal = signal; return first.promise }
+      return { source: 'comments', items: [{ id: 'new', text: '新片热评' }] }
+    }
+    assert.fail('unexpected request ' + method)
+  })
+  t.after(() => player.stop())
+  const initial = player.start()
+  await player.checkAuth()
+  assert.equal(checks, 1)
+  pendingAuth.resolve(signedIn)
+  await initial
+  await new Promise(resolve => setImmediate(resolve))
+  const old = player.loadDanmaku()
+  await player.loadDanmaku()
+  assert.equal(loads, 1)
+  player.step(1)
+  assert.ok(firstSignal.aborted)
+  assert.deepEqual(player.state.danmaku.items, [])
+  await new Promise(resolve => setImmediate(resolve))
+  await player.loadDanmaku()
+  first.resolve({ source: 'native', items: [{ id: 'old', text: '旧片' }] }); await old
+  assert.equal(player.state.media.status, 'ready')
+  assert.equal(player.state.danmaku.source, 'comments')
+  assert.equal(player.state.danmaku.items[0].id, 'new')
+  player.suspendDanmaku(); await player.loadDanmaku()
+  assert.equal(loads, 2)
+})
+
+test('a transient auth check preserves the confirmed playlist; explicit sign-out clears it', async t => {
+  let auth = signedIn
+  const player = new model.Player(async (method, params) => {
+    if (method === 'auth/status') {
+      if (auth instanceof Error) throw auth
+      return auth
+    }
+    return method === 'feed/list' ? { items: [clip('81')] } : ticket(params.awemeId)
+  })
+  t.after(() => player.stop())
+  await player.start()
+  await new Promise(resolve => setImmediate(resolve))
+  for (const transient of [{ status: 'unknown' }, Error('offline')]) {
+    auth = transient
+    await player.checkAuth()
+    assert.equal(player.clip.awemeId, '81')
+    assert.equal(player.state.media.status, 'ready')
+  }
+  auth = { status: 'login_required' }
+  await player.checkAuth()
+  assert.equal(player.clip, undefined)
+})

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { MoyuError } from './errors.js'
+import { showBrowserPage } from './browser.js'
 
 export const ORIGIN = 'https://www.douyin.com'
 const kinds = ['captcha', 'login-verification']
@@ -244,7 +245,7 @@ export class Verification {
       const p = this.#match(id)
       const page = await running.primaryPage(active)
       if (p.window !== page) await page.navigate(p.url, active)
-      await running.connection.send('Target.activateTarget', { targetId: page.targetId }, { signal: active })
+      await showBrowserPage(running, page, active)
       if (p.window !== page) {
         this.#rememberWindow(p, running, page)
         this.#changed()
@@ -253,7 +254,7 @@ export class Verification {
     }, { mode: 'headed', signal, beforeStart: () => this.#match(id) })
   }
 
-  async finish(browser, id, signal) {
+  async finish(browser, id, signal, onConfirmed) {
     const record = this.#match(id)
     const requireWindow = () => {
       this.#match(id)
@@ -285,6 +286,7 @@ export class Verification {
           }
           throw new MoyuError('verification-page-unavailable', '请回到验证窗口中的抖音页面，待页面加载完成后再继续。', { details: this.status })
         }
+        await onConfirmed?.(running.mode, active)
         this.#continued = record
         record.pinNextRead = true
         record.preferDisplayedFeed = true

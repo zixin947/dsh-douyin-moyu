@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { setImmediate as settle } from 'node:timers/promises'
 import { join } from 'node:path'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { Config, createHost } from 'dsh-douyin-moyu'
 import { runtimeConfig } from '../src/host/config.js'
@@ -69,6 +70,12 @@ test('read explicit site status fields, preserve a plain denial, and ignore word
   await assert.rejects(run({}, 429, 'text/html'), { code: 'site-rate-limited' })
 })
 
+async function isolatedConfig(t) {
+  const dataDir = await mkdtemp(join(tmpdir(), 'moyu-verification-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  return { dataDir }
+}
+
 function processFixture() {
   const events = []
   const launched = []
@@ -91,7 +98,7 @@ test('verification stops queued site reads, keeps the same manual target, and re
   const fixture = processFixture()
   const browser = new BrowserManager({}, fixture.launch)
   let challenge = true, reads = 0, lastReadPage, lastDisplayed
-  const host = createHost({}, { browser, readers: { getFeed(page, _limit, _signal, displayed) {
+  const host = createHost(await isolatedConfig(t), { browser, readers: { getFeed(page, _limit, _signal, displayed) {
     reads++
     lastReadPage = page
     lastDisplayed = displayed
@@ -232,7 +239,7 @@ test('revocation between the visible control check and committing an interaction
 
 test('a closed manual window cannot be confirmed or implicitly replaced by a fresh process', async t => {
   const fixture = processFixture(), browser = new BrowserManager({}, fixture.launch)
-  const host = createHost({}, { browser, readers: { getFeed() {
+  const host = createHost(await isolatedConfig(t), { browser, readers: { getFeed() {
     throw new SiteChallenge('captcha', ORIGIN + '/?recommend=1', { source: 'title', match: '安全验证' })
   } } })
   t.after(() => host.dispose())
@@ -253,7 +260,7 @@ test('a closed manual window cannot be confirmed or implicitly replaced by a fre
 
 test('checking a foreign or unready document keeps the pending gate and permits a fresh manual open', async t => {
   const fixture = processFixture(), browser = new BrowserManager({}, fixture.launch)
-  const host = createHost({}, { browser, readers: { getFeed() { throw new SiteChallenge('captcha', ORIGIN + '/?recommend=1') } } })
+  const host = createHost(await isolatedConfig(t), { browser, readers: { getFeed() { throw new SiteChallenge('captcha', ORIGIN + '/?recommend=1') } } })
   t.after(() => host.dispose())
   const { id } = (await host.handle('feed/list')).error.details
   await host.handle('browser/verify', { id })
@@ -271,7 +278,7 @@ test('checking a foreign or unready document keeps the pending gate and permits 
 
 test('a brief clear frame while the verification document is changing does not finish an active challenge', async t => {
   const fixture = processFixture(), browser = new BrowserManager({}, fixture.launch)
-  const host = createHost({}, { browser, readers: { getFeed() { throw new SiteChallenge('captcha', ORIGIN + '/?recommend=1') } } })
+  const host = createHost(await isolatedConfig(t), { browser, readers: { getFeed() { throw new SiteChallenge('captcha', ORIGIN + '/?recommend=1') } } })
   t.after(() => host.dispose())
   const id = (await host.handle('feed/list')).error.details.id
   await host.handle('browser/verify', { id })

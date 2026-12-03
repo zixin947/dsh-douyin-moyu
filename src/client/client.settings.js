@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
     const zh = {
       settingsTab: '抖音摸鱼', settingsSummary: '浏览器、播放偏好与账号互动', configSection: '浏览器与播放',
       browserPath: '浏览器可执行文件', automatic: '留空自动查找 Chrome 或 Edge', pathHint: '使用绝对路径。下次浏览器操作使用新路径。',
-      companionDefault: '新打开的播放器跟随会话', allowInteractions: '允许大飞鱼申请账号互动',
+      companionDefault: '新打开的播放器跟随会话', allowInteractions: '允许大肥鱼申请账号互动',
       interactionRisk: '点赞、收藏或评论会改变你的抖音账号，每次仍需在 DSH 中单独批准。',
       save: '保存设置', saved: '设置已保存', conflict: '保存未生效，已重新读取当前配置。请核对路径和最新值。',
       readOnly: '此处无法写入当前 DSH 配置。', busy: '处理中…', diagnostics: '运行状态', refresh: '刷新状态',
@@ -16,6 +16,8 @@ window.__ModuleLoader__.load({
       mode: '浏览器模式', stopped: '未运行', headed: '前台窗口', headless: '后台运行', lastDisconnect: '最近意外断线',
       privacyKey: '老板键', noKey: '未绑定快捷键', concealed: '画面已隐藏', revealed: '隐藏已关闭',
       authDiagnostic: '检查登录状态', authenticated: '已登录', login_required: '需要登录', unknown: '登录状态待确认',
+      sessionRecovery: '登录恢复', profileSession: '已使用浏览器现有会话', backupSession: '已恢复私有备份',
+      sessionIssue: '登录备份异常', sessionReadIssue: '无法读取或恢复本地会话', sessionWriteIssue: '无法保存本地会话',
       prefSection: '显示偏好备份', prefHint: '备份屏幕宽高。账号登录态由独立 Profile 保存。', exportPrefs: '导出偏好', importPrefs: '恢复偏好',
       processed: '已处理的偏好项', operationFailed: '操作未完成', invalidPath: '请填写绝对路径，或留空自动查找。',
     }
@@ -30,6 +32,8 @@ window.__ModuleLoader__.load({
       mode: 'Browser mode', stopped: 'Stopped', headed: 'Window open', headless: 'Background', lastDisconnect: 'Last unexpected disconnect',
       privacyKey: 'Privacy shortcut', noKey: 'Unbound', concealed: 'Video hidden', revealed: 'Privacy mode off',
       authDiagnostic: 'Check sign-in', authenticated: 'Signed in', login_required: 'Sign-in required', unknown: 'Sign-in unknown',
+      sessionRecovery: 'Session recovery', profileSession: 'Used the existing browser session', backupSession: 'Restored the private backup',
+      sessionIssue: 'Backup issue', sessionReadIssue: 'Could not read or restore the local session', sessionWriteIssue: 'Could not save the local session',
       prefSection: 'Display preference backup', prefHint: 'Backs up screen dimensions. Your dedicated profile stores sign-in.', exportPrefs: 'Export preferences', importPrefs: 'Restore preferences',
       processed: 'Preferences processed', operationFailed: 'Operation unsuccessful', invalidPath: 'Enter an absolute path or leave empty.',
     }
@@ -143,6 +147,9 @@ window.__ModuleLoader__.load({
             h('dl', null, row('mode', data?.mode && t(data.mode)), row('executable', data?.executable || data?.browserError),
               row('activeExecutable', data?.activeExecutable),
               row('profile', data?.profilePath && data.profilePath + (data.profileExists ? '' : ' · ' + t('pendingProfile'))),
+              row('sessionRecovery', data?.session?.restore === 'profile' ? t('profileSession') : data?.session?.restore === 'backup' && t('backupSession')),
+              row('sessionIssue', data?.session?.backup === 'write-failed' ? t('sessionWriteIssue') :
+                (data?.session?.restore === 'restore-failed' || ['unreadable', 'read-failed'].includes(data?.session?.backup)) && t('sessionReadIssue')),
               row('lastDisconnect', data?.lastDisconnect && new Date(data.lastDisconnect).toLocaleString()),
               row('privacyKey', (key || t('noKey')) + ' · ' + t(conceal ? 'concealed' : 'revealed')), row('authDiagnostic', login)),
             h('div', { className: 'dmy-buttons' }, actions('refresh', () => run(refresh)), actions('authDiagnostic', () => run(checkLogin))),

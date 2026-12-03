@@ -5,7 +5,9 @@ import { SidebarPush } from './sidebar.js'
 import { Verification } from './verification.js'
 import { BrowserManager, dataDirectory, findExecutable } from './browser.js'
 import { authStatus, exportPreferences, importPreferences, openLogin } from './auth.js'
+import { LoginSession } from './session.js'
 import { getComments } from './douyin.js'
+import { getDanmaku } from './danmaku.js'
 import { MoyuError } from './errors.js'
 import { MediaProxy } from './proxy.js'
 import { createLibrary, idOf, limitOf } from './library.js'
@@ -30,8 +32,10 @@ function parameters(value, keys) {
 
 export function createHost(input = {}, dependencies = {}) {
   const config = runtimeConfig(input)
-  const { browser = new BrowserManager(config), media = new MediaProxy(), readers } = dependencies
   const dir = dataDirectory(config)
+  const session = new LoginSession(dir)
+  const { browser = new BrowserManager(config, undefined, () => session.startupMode()), media = new MediaProxy(), readers } = dependencies
+  let loginWindow
   const lifetime = new AbortController()
   const pushes = new SidebarPush()
   const verification = new Verification(() => pushes.wake())
@@ -40,8 +44,19 @@ export function createHost(input = {}, dependencies = {}) {
     guard()
     const continued = options.siteRead && !options.decodeVideo ? verification.readWindow(running, options.feed) : null
     try {
-      if (continued) return await action(continued.page, active, continued.displayedFeed)
-      return await running.withPage(page => action(page, active), active, options)
+      if (options.auth && loginWindow?.running === running && !loginWindow.page.signal.aborted) {
+        if (Date.now() - loginWindow.lastCheck < 15_000 && await session.hasTicket(loginWindow.page, active) === false) {
+          return { status: 'login_required', loggedIn: false, user: null }
+        }
+        loginWindow.lastCheck = Date.now()
+      }
+      const read = async (page, displayed) => {
+        if (options.siteRead && !options.decodeVideo) await session.prepare(running, page, active)
+        return action(page, active, displayed, running)
+      }
+      if (continued) return await read(continued.page, continued.displayedFeed)
+      return await running.withPage(page => read(page, false), active,
+        { ...options, primaryInWindow: (options.feed || options.auth) && loginWindow?.running !== running })
     } catch (error) {
       if (options.activeInHeadless && error instanceof MoyuError && error.details.requestedUrl) {
         error.details.browserMode = running.mode
@@ -63,7 +78,8 @@ export function createHost(input = {}, dependencies = {}) {
     }
     return { mode: browser.mode, ...browser.diagnostics, executable, browserError, profilePath,
       profileExists: !!profile?.isDirectory(), companionDefault: config.companionDefault,
-      allowInteractions: config.allowInteractions, verification: verification.status, verificationVersion: verification.version }
+      allowInteractions: config.allowInteractions, verification: verification.status, verificationVersion: verification.version,
+      session: session.status }
   }
   const methods = new Map([
     ['browser/status', [[], () => ({ mode: browser.mode })]],
@@ -73,13 +89,35 @@ export function createHost(input = {}, dependencies = {}) {
     }]],
     ['settings/status', [[], diagnostics]],
     ['browser/verify', [['id'], ({ id }, signal) => verification.open(browser, id, signal)]],
-    ['browser/verify/finish', [['id'], ({ id }, signal) => verification.finish(browser, id, signal)]],
-    ['auth/login', [[], (_, signal) => browser.run(openLogin, { mode: 'headed', signal, beforeStart: guard })]],
-    ['browser/background', [[], (_, signal) => browser.run(running => ({ mode: running.mode }), { mode: 'headless', signal, beforeStart: guard })]],
-    ['auth/status', [[], async (_, signal) => ({ ...await readPage(signal, authStatus), companionDefault: config.companionDefault })]],
+    ['browser/verify/finish', [['id'], ({ id }, signal) => verification.finish(browser, id, signal,
+      (mode, active) => session.rememberMode(mode, active))]],
+    ['auth/login', [[], (_, signal) => browser.run(async (running, active) => {
+      const page = await running.primaryPage(active)
+      await session.prepare(running, page, active)
+      const result = await openLogin(running, active)
+      loginWindow = { running, page, lastCheck: Date.now() }
+      return result
+    }, { mode: 'headed', signal, beforeStart: guard })]],
+    ['browser/background', [[], (_, signal) => browser.run(async (running, active) => {
+      loginWindow = null
+      await session.rememberMode(running.mode, active)
+      return { mode: running.mode }
+    }, { mode: 'headless', signal, beforeStart: guard })]],
+    ['auth/status', [[], async (_, signal) => ({ ...await readPage(signal, async (page, active, _, running) => {
+      const result = await authStatus(page, active, await session.hasTicket(page, active), () => session.signedOut())
+      if (result.loggedIn) {
+        loginWindow = null
+        await session.confirmed(page, running.mode, active)
+      }
+      return result
+    }, { auth: true }), companionDefault: config.companionDefault })]],
     ['preferences/export', [[], (_, signal) => withPage(signal, (page, active) => exportPreferences(page, dir, active))]],
     ['preferences/import', [[], (_, signal) => withPage(signal, (page, active) => importPreferences(page, dir, active))]],
     ['feed/list', [['limit'], ({ limit }, signal) => library.feed(limit, signal)]],
+    ['danmaku/list', [['awemeId', 'limit'], ({ awemeId, limit }, signal) => {
+      const id = idOf(awemeId), count = limitOf(limit, 50, 32)
+      return readPage(signal, (page, active) => getDanmaku(page, id, count, active))
+    }]],
     ['comments/list', [['awemeId', 'limit'], ({ awemeId, limit }, signal) => {
       const id = idOf(awemeId)
       const count = limitOf(limit, 50)

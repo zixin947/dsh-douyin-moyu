@@ -6,11 +6,13 @@ import { join } from 'node:path'
 import { BrowserManager } from '../src/host/browser.js'
 import { authStatus, exportPreferences, importPreferences } from '../src/host/auth.js'
 import { getComments, getFeed } from '../src/host/douyin.js'
+import { getDanmaku } from '../src/host/danmaku.js'
+import { LoginSession } from '../src/host/session.js'
 import { ORIGIN, pollPage } from '../src/host/page-data.js'
 
 // Fixtures are fulfilled in this target before navigation, including the HTML.
 // This exercises Chromium's actual Fetch/XHR and Cookie Store with no account.
-async function serveFixtures(page, loggedIn, detailHtml) {
+async function serveFixtures(page, loggedIn, detailHtml, overrides = []) {
   const feed = { aweme_list: [{ aweme_id: '27', desc: 'fixture', video: { duration: 1200 } }] }
   const responses = new Map([
     ['/', '<script>fetch("/aweme/v1/web/tab/feed/")</script>'],
@@ -20,6 +22,7 @@ async function serveFixtures(page, loggedIn, detailHtml) {
     ['/aweme/v1/web/tab/feed/', feed],
     ['/aweme/v1/web/user/profile/self/', { status_code: 0, user: { uid: '27', nickname: 'fixture' } }],
     ['/aweme/v1/web/comment/list/', { comments: [{ cid: '1', text: '很好', digg_count: 3 }] }],
+    ...overrides,
   ])
   page.on('Fetch.requestPaused', ({ requestId, request }) => {
     const url = new URL(request.url)
@@ -94,4 +97,75 @@ test('real Chromium reads page data, login states and preference backup across a
     await manager.dispose()
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('official native danmaku precede warm comments, empty native lists use the same page, and challenges propagate', {
+  skip: process.env.MOYU_TEST_CHROME !== '1', timeout: 30_000,
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'moyu-danmaku-')), browser = new BrowserManager({ dataDir: dir })
+  t.after(async () => { await browser.dispose(); await rm(dir, { recursive: true, force: true }) })
+  const html = '<script>fetch("/aweme/v1/web/comment/list/?aweme_id=27")</script><video></video>'
+  const run = (native, body = html) => browser.run((running, s) => running.withPage(async page => {
+    await serveFixtures(page, true, body, [['/aweme/v1/web/danmaku/get_v2/', native]])
+    return getDanmaku(page, '27', 10, s)
+  }, s))
+  const raw = '{"status_code":0,"danmaku_list":[{"danmaku_id":7711234567890123456,"item_id":27,"offset_time":170,"text":"原生"}]}'
+  assert.deepEqual(await run(raw), { source: 'native', items: [{ id: '7711234567890123456', text: '原生', offsetMs: 170 }] })
+  assert.deepEqual(await run({ status_code: 0, danmaku_list: [] }), { source: 'comments', items: [{ id: '1', text: '很好' }] })
+  await assert.rejects(run({ status_code: 1, need_verify: true }), { code: 'verification-required' })
+  await assert.rejects(run({ login_required: true }), { code: 'not-logged-in' })
+  assert.deepEqual(await run({ status_code: 0, danmaku_list: [] }, '<div data-e2e="comment-list">暂无评论</div>'), { source: 'empty', items: [] })
+})
+
+test('a fresh Chrome process restores a missing session cookie, confirms the official identity and respects server sign-out', {
+  skip: process.env.MOYU_TEST_CHROME !== '1', timeout: 40_000,
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'moyu-session-restart-')), session = new LoginSession(dir)
+  let manager = new BrowserManager({ dataDir: dir })
+  t.after(async () => { await manager.dispose(); await rm(dir, { recursive: true, force: true }) })
+  let firstPid
+  await manager.run(async (running, signal) => {
+    firstPid = running.child.pid
+    const page = await running.primaryPage(signal)
+    await page.send('Network.enable', {}, signal)
+    await page.send('Network.setCookies', { cookies: [{ name: 'sessionid', value: 'fixture-only', domain: '.douyin.com', path: '/', httpOnly: true, secure: true }] }, signal)
+    await session.confirmed(page, running.mode, signal)
+  })
+  await manager.dispose()
+  const cold = new LoginSession(dir)
+  manager = new BrowserManager({ dataDir: dir }, undefined, () => cold.startupMode())
+  await manager.run(async (running, signal) => {
+    assert.notEqual(running.child.pid, firstPid)
+    const page = await running.primaryPage(signal)
+    // Some Chrome versions also retain session cookies. Explicitly exercise a missing one in this temporary profile.
+    await page.send('Network.enable', {}, signal)
+    await page.send('Network.deleteCookies', { name: 'sessionid', domain: '.douyin.com', path: '/' }, signal)
+    await cold.prepare(running, page, signal)
+    assert.equal(cold.status.restore, 'backup')
+    assert.ok(await cold.hasTicket(page, signal))
+    const overrides = [['/user/self', '<button data-e2e="top-login-button">登录</button><script>setTimeout(()=>fetch("/aweme/v1/web/user/profile/self/"),300)</script>']]
+    await serveFixtures(page, true, null, overrides)
+    assert.equal((await authStatus(page, signal, true)).status, 'authenticated')
+    await running.withPage(async other => {
+      await serveFixtures(other, true, null, [['/aweme/v1/web/user/profile/self/', { is_login: false }]])
+      assert.equal((await authStatus(other, signal, true, () => cold.signedOut())).status, 'login_required')
+      assert.equal(cold.status.backup, 'signed-out')
+    }, signal)
+  })
+})
+
+test('cold self pages without an XHR confirm the account after a passive redirect, and a persistent verification page stays blocked', {
+  skip: process.env.MOYU_TEST_CHROME !== '1', timeout: 25_000,
+}, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'moyu-self-probe-')), browser = new BrowserManager({ dataDir: dir })
+  t.after(async () => { await browser.dispose(); await rm(dir, { recursive: true, force: true }) })
+  async function check(html) {
+    return browser.run((running, s) => running.withPage(async page => {
+      await serveFixtures(page, true, null, [['/user/self', html]])
+      return authStatus(page, s, true)
+    }, s))
+  }
+  assert.equal((await check('<title>抖音</title><header data-e2e="top-login-button">登录</header>')).status, 'authenticated')
+  assert.equal((await check('<title>验证码中间页</title><script>setTimeout(()=>document.title="抖音",250)</script>')).status, 'authenticated')
+  await assert.rejects(check('<title>验证码中间页</title>'), { code: 'verification-required' })
 })

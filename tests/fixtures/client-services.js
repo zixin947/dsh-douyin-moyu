@@ -83,6 +83,9 @@ window.__ModuleLoader__.load({
           'auth/status': { status: loggedIn ? 'authenticated' : 'login_required', loggedIn, companionDefault: settingsState.value.companionDefault },
           'auth/login': { mode: 'headed' }, 'browser/background': { mode: 'headless' }, 'feed/list': { items: clips },
           'comments/list': { items: [{ id: '99', text: '这是一条热评', author: { nickname: '观众' }, digg: 3 }] },
+          'danmaku/list': { source: 'native', items: Array.from({ length: 12 }, (_, i) => ({
+            id: String(i), text: '视频' + params.awemeId + '的弹幕' + i, offsetMs: i * 180,
+          })) },
           'media/url': { expiresAt: Date.now() + 60_000, url: location.origin + '/media/' + (params.awemeId || '').padStart(32, 'a') },
           'sidebar/updates': { push: params.after === recommendation?.id ? null : recommendation, verification, verificationVersion },
           'history/watch': { viewId: params.viewId },

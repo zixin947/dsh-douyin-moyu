@@ -39,6 +39,7 @@ test('RPC validates payloads and cancellation before touching the browser', asyn
   t.after(() => host.dispose())
   for (const [method, payload] of [
     ['feed/list', { limit: 0 }], ['feed/list', { limit: 31 }], ['comments/list', { awemeId: 7381234567890123456 }],
+    ['danmaku/list', { awemeId: '1', limit: 51 }], ['danmaku/list', { awemeId: '../account' }],
     ['comments/list', { awemeId: '../42' }], ['media/url', { url: 'https://untrusted.invalid' }],
     ['preferences/import', { path: '/some/file' }], ['auth/login', []],
   ]) {

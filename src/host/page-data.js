@@ -40,7 +40,7 @@ const needsLogin = () => new MoyuError('not-logged-in', '抖音推荐页要求�
 
 // Subscribe before navigation. Only an expected official endpoint may supply a
 // response body. The recommendation reader may also inspect the rendered page.
-export async function readPageData(page, { url, matches, select, afterNavigate, inspectDocument, displayedFeed = false, timeoutMs = 12_000 }, signal) {
+export async function readPageData(page, { url, matches, select, afterNavigate, inspectDocument, signInOn401 = !!inspectDocument, displayedFeed = false, timeoutMs = 12_000 }, signal) {
   const lifetime = new AbortController()
   const active = AbortSignal.any([page.signal, lifetime.signal, ...(signal ? [signal] : [])])
   active.throwIfAborted()
@@ -107,7 +107,7 @@ export async function readPageData(page, { url, matches, select, afterNavigate, 
       if (trace) trace.pageUrl = pageAddress(source.href)
       if (response.status === 429) return limitReached()
       if (response.status === 401 || response.status === 403) {
-        denial = trace && response.status === 401 ? needsLogin() : new MoyuError('site-denied', '抖音拒绝了此次请求。')
+        denial = signInOn401 && response.status === 401 ? needsLogin() : new MoyuError('site-denied', '抖音拒绝了此次请求。')
         documentDenied = true
       }
       return
@@ -116,7 +116,7 @@ export async function readPageData(page, { url, matches, select, afterNavigate, 
     if ((type !== 'XHR' && type !== 'Fetch' && !(trace && type === 'Other' && jsonType)) || !matches(source)) return
     if (response.status === 429) return limitReached()
     if (response.status === 401 || response.status === 403) {
-      denial = trace && response.status === 401 ? needsLogin() : new MoyuError('site-denied', '抖音拒绝了此次请求。')
+      denial = signInOn401 && response.status === 401 ? needsLogin() : new MoyuError('site-denied', '抖音拒绝了此次请求。')
       if (!jsonType) return result.reject(denial)
       requests.set(requestId, { refused: denial, path: routePath(source.pathname), loaderId, decodedBytes: 0 })
     } else if (response.status >= 200 && response.status < 300) {
@@ -180,6 +180,7 @@ export async function readPageData(page, { url, matches, select, afterNavigate, 
   }))
 
   const pendingResponse = () => pendingRequests.size > 0 || requests.size > 0 || bodies > 0
+  let intermediateUntil
   const check = async (collect, displayed = false) => {
     try {
       let gate, reason
@@ -205,6 +206,16 @@ export async function readPageData(page, { url, matches, select, afterNavigate, 
         reason = evidence?.reason
       }
       if (gate === 'not-logged-in') throw needsLogin()
+      // The site can replace its intermediate document itself. An interactive
+      // widget or a server challenge remains authoritative immediately.
+      if (gate === 'captcha' && reason?.source === 'title' && reason.match === '验证码中间页' && !observedBlock) {
+        intermediateUntil ??= Date.now() + Math.min(1500, timeoutMs / 4)
+        const remaining = intermediateUntil - Date.now()
+        if (remaining > 0) {
+          await delay(remaining, undefined, { signal: active })
+          return check(collect, displayed)
+        }
+      }
       if (gate === 'captcha' || gate === 'login-verification') throw new SiteChallenge(gate, url, reason)
     } catch (error) {
       if (!['cdp-error', 'page-error'].includes(error.code)) throw error
