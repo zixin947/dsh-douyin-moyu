@@ -40,7 +40,7 @@ const needsLogin = () => new MoyuError('not-logged-in', '抖音推荐页要求�
 
 // Subscribe before navigation. Only an expected official endpoint may supply a
 // response body. The recommendation reader may also inspect the rendered page.
-export async function readPageData(page, { url, matches, select, afterNavigate, inspectDocument, signInOn401 = !!inspectDocument, displayedFeed = false, timeoutMs = 12_000 }, signal) {
+export async function readPageData(page, { url, matches, select, afterNavigate, inspectDocument, displayedFeed = false, timeoutMs = 12_000 }, signal) {
   const lifetime = new AbortController()
   const active = AbortSignal.any([page.signal, lifetime.signal, ...(signal ? [signal] : [])])
   active.throwIfAborted()
@@ -107,7 +107,7 @@ export async function readPageData(page, { url, matches, select, afterNavigate, 
       if (trace) trace.pageUrl = pageAddress(source.href)
       if (response.status === 429) return limitReached()
       if (response.status === 401 || response.status === 403) {
-        denial = signInOn401 && response.status === 401 ? needsLogin() : new MoyuError('site-denied', '抖音拒绝了此次请求。')
+        denial = trace && response.status === 401 ? needsLogin() : new MoyuError('site-denied', '抖音拒绝了此次请求。')
         documentDenied = true
       }
       return
@@ -116,7 +116,7 @@ export async function readPageData(page, { url, matches, select, afterNavigate, 
     if ((type !== 'XHR' && type !== 'Fetch' && !(trace && type === 'Other' && jsonType)) || !matches(source)) return
     if (response.status === 429) return limitReached()
     if (response.status === 401 || response.status === 403) {
-      denial = signInOn401 && response.status === 401 ? needsLogin() : new MoyuError('site-denied', '抖音拒绝了此次请求。')
+      denial = trace && response.status === 401 ? needsLogin() : new MoyuError('site-denied', '抖音拒绝了此次请求。')
       if (!jsonType) return result.reject(denial)
       requests.set(requestId, { refused: denial, path: routePath(source.pathname), loaderId, decodedBytes: 0 })
     } else if (response.status >= 200 && response.status < 300) {

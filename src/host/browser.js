@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, lstat, mkdir, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { access, lstat, mkdir, mkdtemp, rm, stat } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join, posix, win32 } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { BrowserPage, CdpConnection } from './cdp.js'
@@ -63,24 +63,18 @@ function untilAbort(work, signal) {
   })
 }
 
-export async function showBrowserPage(browser, page, signal) {
-  if (browser.startedMinimized) {
-    const { windowId, bounds } = await browser.connection.send('Browser.getWindowForTarget', { targetId: page.targetId }, { signal })
-    if (bounds?.windowState === 'minimized') {
-      await browser.connection.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } }, { signal })
-    }
-    browser.startedMinimized = false
-  }
-  await browser.connection.send('Target.activateTarget', { targetId: page.targetId }, { signal })
+export function showBrowserPage(browser, page, signal) {
+  return browser.connection.send('Target.activateTarget', { targetId: page.targetId }, { signal })
 }
 
 class RunningBrowser {
   #closing
 
-  constructor(child, mode, executable) {
+  constructor(child, mode, executable, nativeBackground) {
     this.executable = executable
     this.child = child
     this.mode = mode
+    this.nativeBackground = nativeBackground
     this.connection = new CdpConnection(child.stdio[4], child.stdio[3])
     this.exit = new Promise(resolve => child.once('close', () => {
       this.connection.close()
@@ -99,9 +93,14 @@ class RunningBrowser {
     if (this.primary && !this.primary.signal.aborted) return this.primary
     const { targetInfos } = await this.connection.send('Target.getTargets', {}, { signal })
     const blank = targetInfos.find(target => target.type === 'page' && target.url === 'about:blank')
-    const { targetId } = blank || await this.connection.send('Target.createTarget', { url: 'about:blank' }, { signal })
-    this.primary = await this.attach(targetId, signal)
-    return this.primary
+    const { targetId } = blank || await this.connection.send('Target.createTarget', { url: 'about:blank', newWindow: this.nativeBackground })
+    try {
+      this.primary = await this.attach(targetId, signal)
+      return this.primary
+    } catch (error) {
+      await this.connection.send('Target.closeTarget', { targetId }, { timeoutMs: 2000 }).catch(() => {})
+      throw error
+    }
   }
 
   async watch(url, signal) {
@@ -117,25 +116,67 @@ class RunningBrowser {
     return { mode: this.mode }
   }
 
-  async withPage(operation, signal, { decodeVideo = false, activeInHeadless = false, primaryInWindow = false } = {}) {
+  async withPage(operation, signal, { decodeVideo = false, activeInHeadless = false } = {}) {
     // Once a target is created we must learn its id even if the caller cancels.
     signal?.throwIfAborted()
-    if (primaryInWindow && this.mode === 'headed') return operation(await this.primaryPage(signal))
-    if (decodeVideo && this.mode !== 'headless') {
-      throw new MoyuError('frame-needs-background', '扫码窗口仍然打开。转入后台后可抽取视频画面。')
-    }
-    // Both media decoding and visibility-gated feeds need a visible document.
-    // A headless instance can activate this tab without taking the login window's focus.
+    // Keep site reads in an inactive, minimized window on macOS. Wait for that
+    // state before navigating, and close the window together with its only tab.
     const background = !(decodeVideo || (activeInHeadless && this.mode === 'headless'))
-    const { targetId } = await this.connection.send('Target.createTarget', { url: 'about:blank', background })
+    const { targetId } = await this.connection.send('Target.createTarget', this.nativeBackground
+      ? { url: 'about:blank', newWindow: true, windowState: 'minimized', background: true, focus: false }
+      : { url: 'about:blank', background })
     let page
     try {
+      if (this.nativeBackground) {
+        const { bounds } = await this.connection.send('Browser.getWindowForTarget', { targetId }, { signal })
+        if (bounds?.windowState !== 'minimized') {
+          throw new MoyuError('browser-background-unavailable', 'Chrome 无法以最小化模式打开后台页面。请更新浏览器后重试。')
+        }
+      }
       page = await this.attach(targetId, signal)
       return await operation(page)
     } finally {
-      page?.detach()
-      await this.connection.send('Target.closeTarget', { targetId }, { timeoutMs: 2000 }).catch(() => {})
+      try { await this.#closeTarget(targetId) } catch { /* The target or pipe may already be closed. */ }
+      finally { page?.detach() }
     }
+  }
+
+  async #closeTarget(targetId) {
+    const signal = this.connection.signal
+    await this.connection.send('Target.closeTarget', { targetId }, { timeoutMs: 1500 })
+    // Chrome acknowledges the request before closing the window and its target.
+    const until = Date.now() + 1500
+    do {
+      const { targetInfos } = await this.connection.send('Target.getTargets', {}, { timeoutMs: 1000 })
+      if (!targetInfos.some(info => info.targetId === targetId)) return
+      await delay(40, undefined, { signal })
+    } while (Date.now() < until)
+    throw new MoyuError('browser-busy', '暂时无法关闭插件浏览器窗口。')
+  }
+
+  async #closePage(page) {
+    if (!page || page.signal.aborted) return
+    await this.#closeTarget(page.targetId)
+    page.detach()
+  }
+
+  async switchMode(mode) {
+    if (!this.nativeBackground || mode === 'headless') return false
+    if (mode === 'background') {
+      await this.#closePage(this.primary)
+      await this.#closePage(this.watchPage)
+    }
+    this.mode = mode
+    return true
+  }
+
+  async finishManual(page) {
+    if (this.watchPage && !this.watchPage.signal.aborted) {
+      await this.#closePage(page)
+      return true
+    }
+    // Keep Chrome's verified session in memory while closing the manual window.
+    return this.switchMode('background')
   }
 
   close() {
@@ -160,7 +201,7 @@ class RunningBrowser {
   }
 }
 
-async function launch(config, mode, signal, resume) {
+async function launch(config, mode, signal, backgroundMode) {
   const executable = await findExecutable(config)
   const dir = dataDirectory(config)
   const profile = join(dir, 'chrome-profile')
@@ -168,14 +209,14 @@ async function launch(config, mode, signal, resume) {
   await mkdir(profile, { recursive: true, mode: 0o700 })
   if (!(await lstat(profile)).isDirectory()) throw new MoyuError('invalid-config', '插件 Profile 需要使用独立目录。')
   signal.throwIfAborted()
+  const nativeBackground = backgroundMode === 'background' && mode !== 'headless'
   const child = spawn(executable, [
     '--user-data-dir=' + profile, '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check',
     '--no-proxy-server', '--disable-background-networking', '--disable-sync', '--disable-session-crashed-bubble',
-    ...(resume && mode === 'headed' ? ['--start-minimized'] : []),
-    ...(mode === 'headless' ? ['--headless=new', '--mute-audio'] : ['--autoplay-policy=document-user-activation-required']), 'about:blank',
-  ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], windowsHide: mode === 'headless' })
-  const browser = new RunningBrowser(child, mode, executable)
-  browser.startedMinimized = resume && mode === 'headed'
+    ...(mode === 'headless' ? ['--headless=new', '--mute-audio'] : ['--autoplay-policy=document-user-activation-required']),
+    nativeBackground ? '--no-startup-window' : 'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], windowsHide: mode !== 'headed' })
+  const browser = new RunningBrowser(child, mode, executable, nativeBackground)
   try {
     await browser.connection.send('Browser.getVersion', {}, { signal })
     return browser
@@ -196,10 +237,10 @@ export class BrowserManager {
   #configuredPath
   #lastDisconnect = null
 
-  constructor(config = {}, launchBrowser = launch, startupMode = () => 'headless') {
+  constructor(config = {}, launchBrowser = launch, backgroundMode = 'headless') {
     this.config = config
     this.launchBrowser = launchBrowser
-    this.startupMode = startupMode
+    this.backgroundMode = backgroundMode
   }
 
   get mode() {
@@ -226,13 +267,15 @@ export class BrowserManager {
 
   async #ensure(mode, signal) {
     const path = this.config.executablePath || process.env.DSH_DOUYIN_BROWSER_PATH || ''
-    if (this.#browser && (this.mode === 'stopped' || (mode && mode !== this.mode) || path !== this.#configuredPath)) {
+    if (this.#browser && (this.mode === 'stopped' || path !== this.#configuredPath)) {
+      await this.#retire(this.#browser)
+    }
+    if (this.#browser && mode && mode !== this.mode && !await this.#browser.switchMode?.(mode)) {
       await this.#retire(this.#browser)
     }
     signal.throwIfAborted()
     if (this.#browser) return this.#browser
-    const preferred = mode ?? await this.startupMode()
-    const browser = await this.launchBrowser(this.config, preferred, signal, !mode)
+    const browser = await this.launchBrowser(this.config, mode ?? this.backgroundMode, signal, this.backgroundMode)
     this.#browser = browser
     this.#configuredPath = path
     const transport = browser.connection.signal
@@ -247,7 +290,7 @@ export class BrowserManager {
     return browser
   }
 
-  run(operation, { mode, signal, beforeStart, existing, retryOnDisconnect = false } = {}) {
+  run(operation, { mode, signal, beforeStart, existing, finishedPage, retryOnDisconnect = false } = {}) {
     const active = signal ? AbortSignal.any([signal, this.#lifetime.signal]) : this.#lifetime.signal
     let started = false
     const queued = this.#enqueue(async () => {
@@ -261,18 +304,22 @@ export class BrowserManager {
         const browser = existing ?? await this.#ensure(mode, active)
         const transport = browser.connection.signal
         const connected = AbortSignal.any([active, transport])
+        let value
         try {
           connected.throwIfAborted()
           const lost = AbortSignal.any([transport, this.#lifetime.signal])
-          const value = await untilAbort(() => operation(browser, connected), lost)
+          value = await untilAbort(() => operation(browser, connected), lost)
           connected.throwIfAborted()
-          return value
         } catch (error) {
           active.throwIfAborted()
           if (!transport.aborted) throw error
           await this.#retire(browser)
           if (existing || !retryOnDisconnect || attempt > 0) throw disconnected()
+          continue
         }
+        const page = finishedPage?.(value)
+        if (page && !await browser.finishManual?.(page)) await this.#retire(browser)
+        return value
       }
     })
     // A caller cancelled behind a manual-window operation need not wait for
@@ -289,5 +336,30 @@ export class BrowserManager {
     this.#lifetime.abort(disconnected())
     this.#shutdown ??= this.#enqueue(() => this.#retire(this.#browser))
     return this.#shutdown
+  }
+}
+
+export function createFrameBrowser(config) {
+  let entry, disposal
+  return {
+    async run(operation, options) {
+      if (disposal) throw disconnected()
+      entry ??= mkdtemp(join(tmpdir(), 'moyu-frames-')).then(dir => ({
+        dir, manager: new BrowserManager({ dataDir: dir, get executablePath() { return config.executablePath } }),
+      })).catch(error => { entry = undefined; throw error })
+      const { manager } = await entry
+      if (disposal) throw disconnected()
+      return manager.run(operation, options)
+    },
+    dispose() {
+      disposal ??= (async () => {
+        if (!entry) return
+        const { dir, manager } = await entry.catch(() => ({}))
+        if (!manager) return
+        await manager.dispose()
+        await rm(dir, { recursive: true, force: true })
+      })()
+      return disposal
+    },
   }
 }

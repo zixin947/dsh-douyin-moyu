@@ -117,7 +117,7 @@ window.__ModuleLoader__.load({
         this.requests = new Map()
         this.listeners = new Set()
         this.state = {
-          auth: 'checking', authBusy: false, authError: null, loginOpen: false,
+          auth: 'checking', authBusy: false, authError: null, cliLogin: null, loginOpen: false,
           verification: null, verifyBusy: false, verifyError: '', companionDefault: undefined,
           items: [], index: 0, feed: 'idle', feedError: null, feedDiagnostics: null, media: idleMedia(), comments: closedComments(),
           danmaku: { status: 'idle', items: [] },
@@ -160,6 +160,9 @@ window.__ModuleLoader__.load({
               this.verificationVersion = error.details.version ?? this.verificationVersion
               this.update({ verification: error.details, verifyError: '' })
             }
+            if (error?.code === 'moyu/cli-auth-required' && (key === 'comments' || key === 'danmaku')) {
+              this.update({ auth: 'login_required', authError: error.message })
+            }
             failure(error?.message || '', error)
           }
         } finally {
@@ -185,34 +188,59 @@ window.__ModuleLoader__.load({
           danmaku: { status: 'idle', items: [] }, share: 'idle', shareError: '', shareNote: '', historyError: false }
       }
 
-      checkAuth() {
-        if (this.requests.has('auth') || this.state.verification) return
-        return this.request('auth', 'auth/status', {}, { authBusy: true, authError: null }, value => {
-          const auth = value?.status === 'authenticated' && value.loggedIn === true ? 'authenticated' :
-            value?.status === 'login_required' ? 'login_required' : 'unknown'
-          if (auth === 'unknown' && this.state.auth === 'authenticated') {
-            this.update({ authBusy: false })
-            return
-          }
-          const account = auth === 'authenticated' ? value.user?.id ?? null : null
-          const reset = auth !== 'authenticated' || this.account !== account
-          this.account = account
-          this.update({ ...(reset ? this.clearFeed() : {}), auth, authBusy: false,
-            companionDefault: this.state.companionDefault ?? value?.companionDefault })
-          if (auth !== 'authenticated') return
-          if (this.state.items.length === 0) void this.fetchFeed()
-          else if (this.state.media.status === 'loading') void this.loadMedia()
-        }, message => {
-          if (this.state.auth === 'authenticated') { this.update({ authBusy: false, authError: message }); return }
-          this.account = null
-          this.update({ ...this.clearFeed(), auth: 'unknown', authBusy: false, authError: message })
-        })
+      acceptAuth(value) {
+        if (value?.status === 'pending' && Number.isFinite(value.expiresAt) && /^data:image\/png;base64,/.test(value.qr)) {
+          this.update({ auth: 'login_required', authBusy: false, cliLogin: { qr: value.qr, expiresAt: value.expiresAt } })
+          return
+        }
+        const auth = value?.status === 'authenticated' && value.loggedIn === true ? 'authenticated' :
+          value?.status === 'login_required' ? 'login_required' : 'unknown'
+        if (auth === 'unknown' && this.state.auth === 'authenticated') {
+          this.update({ authBusy: false })
+          return
+        }
+        const account = auth === 'authenticated' ? value.user?.id ?? null : null
+        const reset = auth !== 'authenticated' || this.account !== account
+        this.account = account
+        this.update({ ...(reset ? this.clearFeed() : {}), auth, authBusy: false, cliLogin: null,
+          companionDefault: this.state.companionDefault ?? value?.companionDefault })
+        if (auth !== 'authenticated') return
+        if (!this.clip) void this.fetchFeed()
+        else if (this.state.media.status === 'loading') void this.loadMedia()
+        if (this.state.comments.open && this.state.comments.status === 'error') void this.showComments()
       }
 
+      authorize(method) {
+        if (this.requests.has('auth')) return
+        return this.request('auth', method, {}, { authBusy: true, authError: null }, value => this.acceptAuth(value),
+          message => {
+            if (this.state.auth === 'authenticated' || this.state.cliLogin) {
+              this.update({ authBusy: false, authError: message })
+              return
+            }
+            this.update({ auth: 'unknown', authBusy: false, authError: message })
+          })
+      }
+
+      checkAuth() { return this.authorize(this.state.cliLogin ? 'auth/complete' : 'auth/status') }
+
       openLogin() {
-        return this.request('auth', 'auth/login', {}, { authBusy: true, authError: null },
-          () => this.update({ authBusy: false, loginOpen: true }),
-          message => this.update({ authBusy: false, authError: message }))
+        return this.authorize('auth/login')
+      }
+
+      openWebsiteLogin() {
+        if (this.state.authBusy) return
+        return this.request('auth', 'browser/login', {}, { authBusy: true, authError: null },
+          () => this.update({ authBusy: false, loginOpen: true }), message => this.update({ authBusy: false, authError: message }))
+      }
+
+      checkWebsiteLogin() {
+        if (!this.state.loginOpen || this.state.authBusy || this.requests.has('website-login')) return
+        return this.request('website-login', 'browser/login/status', {}, {}, value => {
+          if (!this.state.loginOpen || !['ready', 'closed'].includes(value?.status)) return
+          this.update({ loginOpen: false })
+          if (value.status === 'ready') return this.fetchFeed()
+        }, () => {})
       }
 
       background(retryFeed = false) {
@@ -278,8 +306,7 @@ window.__ModuleLoader__.load({
           this.select(items.length - Math.min(fresh.length, items.length), items)
         }, (message, error) => {
           if (error?.code === 'moyu/not-logged-in') {
-            this.account = null
-            this.update({ ...this.clearFeed(), auth: 'login_required', loginOpen: false, authError: message })
+            this.update({ ...this.clearFeed(), feed: 'login-required', feedError: message })
             return
           }
           this.update({ feed: 'error', feedError: message, feedDiagnostics: error?.details?.requestedUrl ? error.details : null })

@@ -129,31 +129,30 @@ window.__ModuleLoader__.load({
         }, [player, visible, hidden, tab.signal, sessionId])
 
         useEffect(() => {
-          if (!visible || hidden || tab.signal.aborted) return
-          if (!state.loginOpen || state.auth === 'authenticated' || state.verification) return
+          if (!visible || hidden || tab.signal.aborted || !state.cliLogin) return
           const timer = setInterval(() => {
-            if (!player.snapshot().authBusy && !player.snapshot().verification && player.snapshot().loginOpen && player.snapshot().auth !== 'authenticated') {
-              void player.checkAuth()
-            }
+            if (player.snapshot().cliLogin) void player.checkAuth()
           }, 3000)
           return () => clearInterval(timer)
-        }, [player, visible, hidden, tab.signal, state.loginOpen, state.auth, !!state.verification])
+        }, [player, visible, hidden, tab.signal, state.cliLogin?.expiresAt])
 
         useEffect(() => {
-          if (!visible || hidden || tab.signal.aborted) return
-          if (!state.verification?.opened) return
-          const timer = setInterval(() => {
-            const snap = player.snapshot()
-            if (!snap.verifyBusy && snap.verification?.opened) void player.verify(true)
-          }, 3000)
-          return () => clearInterval(timer)
-        }, [player, visible, hidden, tab.signal, state.verification?.id, state.verification?.opened])
+          if (!visible || hidden || !state.loginOpen || state.verification || tab.signal.aborted) return
+          const resume = () => void player.checkWebsiteLogin()
+          const timer = setInterval(resume, 2000)
+          window.addEventListener('focus', resume)
+          return () => {
+            clearInterval(timer)
+            window.removeEventListener('focus', resume)
+          }
+        }, [player, visible, hidden, state.loginOpen, !!state.verification, tab.signal])
 
         useEffect(() => {
-          if (!danmakuOn || !clip?.awemeId || media.status !== 'ready' || !visible || hidden || tab.signal.aborted || state.verification) return
+          if (!danmakuOn || !clip?.awemeId || media.status !== 'ready' || state.auth !== 'authenticated' ||
+              !visible || hidden || tab.signal.aborted || state.verification) return
           void player.loadDanmaku()
           return () => player.suspendDanmaku()
-        }, [player, danmakuOn, clip?.awemeId, media.status, visible, hidden, tab.signal, !!state.verification])
+        }, [player, danmakuOn, clip?.awemeId, media.status, state.auth, visible, hidden, tab.signal, !!state.verification])
 
         useLayoutEffect(() => {
           const el = video.current
@@ -232,8 +231,13 @@ window.__ModuleLoader__.load({
 
         function authView() {
           if (state.auth === 'checking') return notice(t('checking'), null, null, false, null, true)
-          const title = state.loginOpen ? 'opened' : state.auth === 'unknown' ? 'unknown' : 'loginTitle'
-          const checkFirst = state.loginOpen || state.auth === 'unknown'
+          if (state.cliLogin) {
+            return notice(t('loginTitle'), state.authError || t('loginHint'),
+              [button(t('check'), () => player.checkAuth(), { disabled: state.authBusy })], !!state.authError,
+              h('img', { className: 'dmy-auth-qr', src: state.cliLogin.qr, alt: t('loginQr') }))
+          }
+          const title = state.auth === 'unknown' ? 'unknown' : 'loginTitle'
+          const checkFirst = state.auth === 'unknown'
           return notice(t(title), state.authError || (state.auth === 'unknown' ? null : t('loginHint')), [
             button(t(checkFirst ? 'check' : 'login'), () => checkFirst ? player.checkAuth() : player.openLogin(),
               { className: 'dmy-primary', disabled: state.authBusy }),
@@ -245,7 +249,6 @@ window.__ModuleLoader__.load({
           const d = state.feedDiagnostics
           if (!d) return null
           return h('details', { className: 'dmy-diagnostics' }, h('summary', null, t('readDiagnostics')),
-            d.inVerificationWindow && d.visibility === 'hidden' && h('p', null, t('verifiedWindowHidden')),
             d.pageTitle && h('p', null, d.pageTitle),
             h('p', null, t(d.pageUrl ? 'pageAddress' : 'requestedAddress') + ' · ' + (d.pageUrl || d.requestedUrl)),
             h('p', null, t('apiPaths')), d.apiPaths?.length
@@ -253,11 +256,17 @@ window.__ModuleLoader__.load({
               : h('p', null, t('noApiPaths')))
         }
         function feedRetry(primary) {
-          const hiddenWindow = state.feedDiagnostics?.browserMode === 'headed' && state.feedDiagnostics.visibility === 'hidden' && !state.feedDiagnostics.inVerificationWindow
+          const hiddenWindow = state.feedDiagnostics?.browserMode === 'headed' && state.feedDiagnostics.visibility === 'hidden'
           return button(t(hiddenWindow ? 'backgroundRetry' : 'retry'), () => hiddenWindow ? player.background(true) : player.fetchFeed(),
             { disabled: state.authBusy, className: primary ? 'dmy-primary' : undefined })
         }
         function feedView() {
+          if (state.feed === 'login-required') {
+            return notice(t('websiteLoginTitle'), state.authError || t(state.loginOpen ? 'websiteOpened' : 'websiteLoginHint'), [
+              button(t('websiteLogin'), () => player.openWebsiteLogin(), { className: 'dmy-primary', disabled: state.authBusy }),
+              feedRetry(false),
+            ])
+          }
           if (state.feed === 'error' || state.feed === 'empty') {
             return notice(t(state.feed === 'empty' ? 'empty' : 'feedError'), state.feedError,
               [feedRetry(true)], true, feedDiagnostics())
@@ -350,7 +359,7 @@ window.__ModuleLoader__.load({
               h('span', { className: 'dmy-pill' }, h('span', { className: dotClass, 'aria-hidden': true }), t(phaseLabel)),
               iconButton(t('hide'), 'eye', privacy.toggle, { ref: hide, className: 'dmy-push',
                 title: [t('hide'), privacyKey].filter(Boolean).join(' · '), 'aria-keyshortcuts': privacyKey || undefined })),
-            state.auth === 'authenticated' && state.loginOpen && h('div', { className: 'dmy-banner' },
+            state.auth === 'authenticated' && state.loginOpen && clip && h('div', { className: 'dmy-banner' },
               button(t('background'), () => player.background(), { className: 'dmy-ghost', disabled: state.authBusy }),
               state.authError && h('span', { role: 'status' }, state.authError)),
             state.push && h('div', { className: 'dmy-banner' }, h('p', { role: 'status', className: 'dmy-caption dmy-push-note', title: state.push.clip.title },

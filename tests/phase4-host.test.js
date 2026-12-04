@@ -94,14 +94,13 @@ function processFixture() {
   return { events, launched, launch }
 }
 
-test('verification stops queued site reads, keeps the same manual target, and requires a user-confirmed return', async t => {
+test('verification stops queued site reads, keeps the manual target until clear and closes it before restarting reads', async t => {
   const fixture = processFixture()
   const browser = new BrowserManager({}, fixture.launch)
-  let challenge = true, reads = 0, lastReadPage, lastDisplayed
-  const host = createHost(await isolatedConfig(t), { browser, readers: { getFeed(page, _limit, _signal, displayed) {
+  let challenge = true, reads = 0, lastReadPage
+  const host = createHost(await isolatedConfig(t), { browser, readers: { getFeed(page) {
     reads++
     lastReadPage = page
-    lastDisplayed = displayed
     if (challenge) throw new SiteChallenge('captcha', ORIGIN + '/?recommend=1', { source: 'title', match: '安全验证' })
     return { items: [] }
   } } })
@@ -130,17 +129,17 @@ test('verification stops queued site reads, keeps the same manual target, and re
   fixture.launched.at(-1).page.challenge = null
   const held = host.handle('sidebar/updates', { sessionId: 'current', verificationVersion: blocked.error.details.version })
   const finished = (await host.handle('browser/verify/finish', { id })).value
-  assert.equal(finished.mode, 'headed')
+  assert.equal(finished.mode, 'stopped')
+  assert.equal(manual.page.signal.aborted, true)
   assert.deepEqual((await held).value, { push: null, verification: null, verificationVersion: finished.verificationVersion })
   assert.equal(reads, 1)
   assert.deepEqual((await host.handle('feed/list')).value, { items: [] })
-  assert.equal(lastReadPage, manual.page)
-  assert.equal(lastDisplayed, true)
+  assert.notEqual(lastReadPage, manual.page)
+  const backgroundPage = lastReadPage
   await host.handle('feed/list')
-  assert.equal(lastReadPage, manual.page)
-  assert.equal(lastDisplayed, false)
+  assert.equal(lastReadPage, backgroundPage)
   assert.deepEqual(fixture.events.filter(e => e[0] === 'launch' || e[0] === 'exit'),
-    [['launch','headless'], ['exit','headless'], ['launch','headed']])
+    [['launch','headless'], ['exit','headless'], ['launch','headed'], ['exit','headed'], ['launch','headless']])
   assert.equal(new SiteChallenge('captcha', ORIGIN + '/aweme/v1/?token=private').pageUrl, null)
   assert.equal(new SiteChallenge('captcha', 'https://www.douyin.com.evil.invalid/video/81').pageUrl, null)
 })

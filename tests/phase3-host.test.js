@@ -116,15 +116,15 @@ test('Agent tools expose bounded structured video data, durable image blocks, ex
     getFeed: async (_p, n) => { assert.equal(n, 2); return { items: [clip] } },
     searchVideos: async (_p, k) => { assert.equal(k, '潮汐'); return { items: [clip] } },
     videoDetail: async () => clip,
-    getComments: async () => { if (failComments) throw new MoyuError('site-denied', '站点拒绝'); return { items: [{ id: '1', text: '好看', digg: 2 }] } },
     captureFrames: async (_p, _url, n) => {
       captures++
       if (failFrames) throw new MoyuError('frame-unavailable', '暂无画面')
       return Array.from({ length: n }, (_, i) => ({ timeMs: i * 100, mediaType: 'image/jpeg', data: 'ZmFrZQ==' }))
     },
   }
+  const readComments = async () => { if (failComments) throw new MoyuError('site-denied', '站点拒绝'); return { items: [{ id: '1', text: '好看', digg: 2 }] } }
   const media = { remember() {}, async framePage() { return 'fixture' } }
-  const library = createLibrary({ dir, readers, media, withPage: (s, fn) => fn({}, s) })
+  const library = createLibrary({ dir, readers, comments: readComments, media, withPage: (s, fn) => fn({}, s) })
   t.after(() => library.dispose())
   const registered = new Map()
   const store = {

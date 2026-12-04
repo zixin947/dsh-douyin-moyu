@@ -58,7 +58,7 @@ window.__ModuleLoader__.load({
             details: { requestedUrl: 'https://www.douyin.com/', pageUrl: 'https://www.douyin.com/jingxuan', pageTitle: '抖音精选',
               browserMode: 'headed', visibility: 'hidden', apiPaths: ['/aweme/v1/web/fixture/'] } } }
         }
-        if (armChallenge && key === 'comments/list') {
+        if (armChallenge && key === 'media/url') {
           armChallenge = false
           verificationVersion = 'blocked-' + (++changesToGate)
           verification = { id: verificationVersion, kind: 'captcha', opened: false, version: verificationVersion,
@@ -72,20 +72,23 @@ window.__ModuleLoader__.load({
           verification = null
           verificationVersion = 'released-' + changesToGate
         }
-        if (verification && ['auth/status', 'comments/list'].includes(key)) {
+        if (verification && key === 'media/url') {
           return { ok: false, error: { code: 'moyu/verification-required', message: '需要人工验证', details: verification } }
         }
+        const auth = { status: loggedIn ? 'authenticated' : 'login_required', loggedIn, companionDefault: settingsState.value.companionDefault }
+        const pending = { status: 'pending', expiresAt: 2100000000000,
+          qr: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+P9ZsAAAAASUVORK5CYII=' }
+        const comments = Array.from({ length: 12 }, (_, i) => ({ id: String(i), text: i === 0 ? '这是一条热评' : '视频' + params.awemeId + '的评论' + i,
+          author: { nickname: '观众' }, digg: 12 - i }))
         const values = {
           'settings/status': { executable: '/fixture/Chrome', profilePath: '/fixture/private/chrome-profile', profileExists: true,
             mode: verification?.opened ? 'headed' : 'headless', verification },
           'preferences/export': { count: 2 }, 'preferences/import': { count: 1 },
           'browser/verify': verification, 'browser/verify/finish': { mode: 'headed', verificationVersion },
-          'auth/status': { status: loggedIn ? 'authenticated' : 'login_required', loggedIn, companionDefault: settingsState.value.companionDefault },
-          'auth/login': { mode: 'headed' }, 'browser/background': { mode: 'headless' }, 'feed/list': { items: clips },
-          'comments/list': { items: [{ id: '99', text: '这是一条热评', author: { nickname: '观众' }, digg: 3 }] },
-          'danmaku/list': { source: 'native', items: Array.from({ length: 12 }, (_, i) => ({
-            id: String(i), text: '视频' + params.awemeId + '的弹幕' + i, offsetMs: i * 180,
-          })) },
+          'auth/status': auth, 'auth/login': pending, 'auth/complete': loggedIn ? auth : pending,
+          'browser/background': { mode: 'headless' }, 'feed/list': { items: clips },
+          'comments/list': { items: comments },
+          'danmaku/list': { source: 'comments', items: comments.map(({ id, text }) => ({ id, text })) },
           'media/url': { expiresAt: Date.now() + 60_000, url: location.origin + '/media/' + (params.awemeId || '').padStart(32, 'a') },
           'sidebar/updates': { push: params.after === recommendation?.id ? null : recommendation, verification, verificationVersion },
           'history/watch': { viewId: params.viewId },
@@ -121,6 +124,10 @@ window.__ModuleLoader__.load({
         },
         conflict() { conflict = true },
         challenge() { armChallenge = true },
+        finishChallenge() {
+          verification = null
+          verificationVersion = 'released-' + changesToGate
+        },
         login() { loggedIn = true },
         missFeed() { feedTimeout = true },
         recommend(id) { recommendation = { id: 'push-test', reason: '一起看', clip: { awemeId: id, title: '大海', author: { nickname: '作者' } } } },

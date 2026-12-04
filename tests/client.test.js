@@ -107,7 +107,9 @@ test('Client RPC calls the Phase 1 channel; login, background, feed, media, comm
     assert.equal(channel, '/api')
     assert.ok(signal instanceof AbortSignal)
     calls.push([name, params])
-    const methods = { 'auth/status': auth, 'auth/login': { mode: 'headed' }, 'browser/background': { mode: 'headless' },
+    const methods = { 'auth/status': auth, 'auth/complete': auth,
+      'auth/login': { status: 'pending', expiresAt: Date.now() + 60_000, qr: 'data:image/png;base64,iVBOR' },
+      'browser/login': { mode: 'headed' }, 'browser/background': { mode: 'headless' },
       'feed/list': { items: videos }, 'media/url': ticket(params.awemeId || '1'), 'comments/list': { items: [{ id: '1', text: '热评' }] } }
     return { ok: true, value: methods[name.slice('douyin-moyu/'.length)] }
   } } })
@@ -117,9 +119,13 @@ test('Client RPC calls the Phase 1 channel; login, background, feed, media, comm
   assert.equal(player.state.auth, 'login_required')
   assert.equal(calls.length, 1)
   await player.openLogin()
+  assert.match(player.state.cliLogin.qr, /^data:image/)
   auth = signedIn
   await player.checkAuth()
   await settle()
+  assert.equal(player.state.cliLogin, null)
+  assert.ok(calls.some(([name]) => name === 'douyin-moyu/auth/complete'))
+  await player.openWebsiteLogin()
   assert.equal(player.state.loginOpen, true)
   await player.background()
   assert.equal(player.state.loginOpen, false)
@@ -343,23 +349,35 @@ test('the sidebar retries the blocked read only after manual confirmation and ke
   assert.deepEqual(trace, ['auth/status', 'feed/list', 'browser/verify', 'browser/verify/finish', 'feed/list'])
 })
 
-test('a sign-in barrier in the feed clears the old account and takes the user back to QR login', async t => {
+test('website sign-in keeps CLI authorization and resumes the feed when the manual window closes successfully', async t => {
   const calls = []
+  let status = 'pending'
   const player = new model.Player(model.createRpc({ rpc: { async call(_channel, method, args) {
     calls.push(method)
     if (method.endsWith('auth/status')) return { ok: true, value: { ...signedIn, user: { id: 'old' } } }
-    if (method.endsWith('auth/login')) return { ok: true, value: { mode: 'headed' } }
+    if (method.endsWith('browser/login')) return { ok: true, value: { mode: 'headed' } }
+    if (method.endsWith('browser/login/status')) return { ok: true, value: { status } }
+    if (method.endsWith('feed/list') && status === 'ready') return { ok: true, value: { items: [clip('81')] } }
+    if (method.endsWith('media/url')) return { ok: true, value: ticket(args.awemeId) }
     return { ok: false, error: { code: 'moyu/not-logged-in', message: '官网要求登录', details: {} } }
   } } }))
   t.after(() => player.stop())
   await player.start(); await settle()
-  assert.equal(player.state.auth, 'login_required')
-  assert.equal(player.account, null)
-  assert.equal(player.state.feed, 'idle')
-  assert.equal(player.state.authError, '官网要求登录')
-  await player.openLogin()
+  assert.equal(player.state.auth, 'authenticated')
+  assert.equal(player.account, 'old')
+  assert.equal(player.state.feed, 'login-required')
+  assert.equal(player.state.feedError, '官网要求登录')
+  await player.openWebsiteLogin()
+  assert.equal(player.state.loginOpen, true)
+  await player.checkWebsiteLogin()
   assert.equal(player.state.loginOpen, true)
   assert.equal(calls.filter(c => c.endsWith('feed/list')).length, 1)
+  status = 'ready'
+  await player.checkWebsiteLogin()
+  await settle()
+  assert.equal(player.state.loginOpen, false)
+  assert.equal(player.clip.awemeId, '81')
+  assert.equal(calls.filter(c => c.endsWith('feed/list')).length, 2)
 })
 
 test('a user-requested background retry replaces a hidden-tab timeout and clears obsolete diagnostics', async t => {

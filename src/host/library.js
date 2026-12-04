@@ -1,4 +1,4 @@
-import { getFeed, getComments, searchTerm, searchVideos, videoDetail, validAwemeId } from './douyin.js'
+import { getFeed, searchTerm, searchVideos, videoDetail, validAwemeId } from './douyin.js'
 import { captureFrames } from './frames.js'
 import { WatchHistory, sessionKey, viewKey } from './history.js'
 import { SidebarPush } from './sidebar.js'
@@ -26,8 +26,8 @@ function issue(part, error) {
     message: error instanceof MoyuError ? error.message : '暂时无法取得这项内容。' }
 }
 
-export function createLibrary({ withPage, media, dir, history = new WatchHistory(dir), pushes = new SidebarPush(),
-  readers = { getFeed, getComments, searchVideos, videoDetail, captureFrames } }) {
+export function createLibrary({ withPage, comments: readComments, media, dir, history = new WatchHistory(dir), pushes = new SidebarPush(),
+  readers = { getFeed, searchVideos, videoDetail, captureFrames } }) {
   const clips = new Map()
   function remember(items) {
     media.remember(items)
@@ -74,7 +74,7 @@ export function createLibrary({ withPage, media, dir, history = new WatchHistory
     const issues = []
     let comments = [], frames = []
     try {
-      const response = await withPage(signal, (p, s) => readers.getComments(p, id, 8, s))
+      const response = await readComments(id, 8, signal)
       comments = response.items.map(c => ({ ...c, text: c.text.slice(0, 400) }))
     } catch (error) {
       signal.throwIfAborted()
@@ -99,7 +99,7 @@ export function createLibrary({ withPage, media, dir, history = new WatchHistory
     },
     async feed(limit, signal) {
       const n = limitOf(limit, 30)
-      const result = await withPage(signal, (p, s, displayed) => readers.getFeed(p, n, s, displayed), { activeInHeadless: true, feed: true })
+      const result = await withPage(signal, (p, s) => readers.getFeed(p, n, s), { activeInHeadless: true })
       signal.throwIfAborted()
       remember(result.items)
       return result

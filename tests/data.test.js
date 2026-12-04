@@ -1,9 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { getComments, getFeed, parseComments, parseFeed, searchVideos, videoDetail } from '../src/host/douyin.js'
-import { parseSelf } from '../src/host/auth.js'
-import { parseDanmaku } from '../src/host/danmaku.js'
+import { getFeed, parseComments, parseFeed, searchVideos, videoDetail } from '../src/host/douyin.js'
 import { ORIGIN, readPageData } from '../src/host/page-data.js'
 import { MAX_JSON_BYTES, RESOURCE_BUFFER_BYTES } from '../src/host/read-limits.js'
 import { hydratedFeed } from '../src/host/feed-page.js'
@@ -48,25 +46,6 @@ test('native playback prefers an offered progressive AVC file for DASH videos in
   const json = { aweme_list: [{ ...raw, video }] }
   assert.equal(parseFeed(json)[0].videoUrl, mp4)
   assert.equal(parseFeed({ aweme_list: hydratedFeed(json, 1) })[0].videoUrl, mp4)
-})
-
-test('rendered comments wait for a matching network request and cannot replace its refusal', async () => {
-  const url = ORIGIN + '/aweme/v1/web/comment/list/?aweme_id=' + id
-  const page = fixturePage(p => {
-    p.events.emit('Network.requestWillBeSent', { requestId: 'pending', type: 'XHR', request: { url } })
-    setTimeout(() => { p.response('pending', url, 403); p.finish('pending') }, 20)
-  })
-  page.evaluate = async expression => expression.includes('function commentDocument') ?
-    [{ cid: '1', text: '已有评论', user: {nickname: '作者'}, digg_count: 1 }] : null
-  await assert.rejects(getComments(page, id, 3), { code: 'site-denied' })
-})
-
-test('only a successful self response with an identified account establishes login', () => {
-  assert.deepEqual(parseSelf({ status_code: 0, user: { uid: '7', nickname: '小鱼', unrelated: 'ignored' } }),
-    { status: 'authenticated', loggedIn: true, user: { id: '7', nickname: '小鱼' } })
-  assert.equal(parseSelf({ status_code: 1, user: { uid: '7', nickname: '小鱼' } }), null)
-  assert.equal(parseSelf({ status_code: 0, user: { uid: '0', nickname: '访客' } }), null)
-  assert.equal(parseSelf({ is_login: false }).status, 'login_required')
 })
 
 function fixturePage(navigate, data = { aweme_list: [raw] }) {
@@ -159,17 +138,14 @@ test('oversized decoded bodies and transfers report their byte limits and preser
   assert.deepEqual(denied.reads, [])
 })
 
-test('search, detail and comments also read complete responses larger than the former 2 MiB limit', async () => {
+test('search and detail also read complete responses larger than the former 2 MiB limit', async () => {
   const bytes = 3 * 1024 * 1024
   const page = (path, fields) => responsePage(sizedJson(fields, bytes), { path, transfer: bytes })
   const search = await searchVideos(page('/aweme/v1/web/search/item/?keyword=rain', { data: [{ aweme_info: raw }] }), 'rain', 1)
   assert.equal(search.items[0].awemeId, id)
   const detail = await videoDetail(page('/aweme/v1/web/aweme/detail/?aweme_id=' + id, { aweme_detail: raw }), id)
   assert.equal(detail.title, raw.desc)
-  const comments = await getComments(page('/aweme/v1/web/comment/list/?aweme_id=' + id, {
-    comments: [{ cid: '88', aweme_id: id, text: '雨后', digg_count: 7 }],
-  }), id, 1)
-  assert.equal(comments.items[0].digg, 7)
+
 })
 
 test('network capture waits for completion and reads only the expected official feed', async () => {
@@ -187,18 +163,6 @@ test('network capture waits for completion and reads only the expected official 
   assert.equal(feed.items[0].id, id)
   assert.deepEqual(page.reads, ['right'])
   assert.deepEqual(page.events.eventNames(), [])
-})
-
-test('comments bind the actual response video ID before reading its body', async () => {
-  const path = ORIGIN + '/aweme/v1/web/comment/list/?aweme_id='
-  const page = fixturePage(p => {
-    p.response('wrong', path + '12')
-    p.finish('wrong')
-    p.response('right', path + id)
-    p.finish('right')
-  }, { comments: [] })
-  assert.deepEqual(await getComments(page, id, 5), { items: [], sort: 'likes_on_page' })
-  assert.deepEqual(page.reads, ['right'])
 })
 
 test('denial, no matching response and cancellation remain distinguishable from an empty feed', async () => {
@@ -317,13 +281,4 @@ test('on a retained tab, wait for the current business response before accepting
     assert.deepEqual(e.reason, { source: 'response', match: '/aweme/v1/web/feed' })
     return true
   })
-})
-
-test('native danmaku are bound to the requested video, deduplicated and limited to display data', () => {
-  const row = { item_id: '123', danmaku_id: 'more-than-a-safe-integer', text: ' 官方弹幕 ', offset_time: 12, user_id: 'private' }
-  const result = parseDanmaku({ status_code: 0, danmaku_list: [row, row, { ...row, danmaku_id: 'ad', is_ad: true },
-    { ...row, danmaku_id: 'other', item_id: '321' }, { ...row, danmaku_id: 'first', offset_time: 0, text: '先出现' }] }, '123', 20)
-  assert.deepEqual(result, [{ id: 'first', text: '先出现', offsetMs: 0 }, { id: row.danmaku_id, text: '官方弹幕', offsetMs: 12 }])
-  assert.deepEqual(parseDanmaku({ status_code: 0, danmaku_list: [] }, '123', 1), [])
-  assert.equal(parseDanmaku({ status_code: 1, danmaku_list: [] }, '123', 1), null)
 })

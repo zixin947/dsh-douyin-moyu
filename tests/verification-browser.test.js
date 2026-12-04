@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { BrowserManager } from '../src/host/browser.js'
+import { BrowserManager, createFrameBrowser } from '../src/host/browser.js'
 import { createHost } from '../src/host/index.js'
 import { getFeed } from '../src/host/douyin.js'
 import { ORIGIN, pollPage } from '../src/host/page-data.js'
@@ -59,15 +59,16 @@ test('visible verification evidence distinguishes real gates from transparent, e
   } finally { await manager.dispose(); await rm(dir, { recursive: true, force: true }) }
 })
 
-test('manual confirmation keeps the real headed PID, tab and displayed document; a new server challenge still blocks', {
+test('real Chrome automatically closes an answered challenge window and still honors a new server challenge', {
   skip: !chrome || !display, timeout: 50_000,
 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'moyu-verification-session-'))
-  const browser = new BrowserManager({ dataDir: dir })
+  const background = process.platform === 'darwin' ? 'background' : 'headless'
+  const browser = new BrowserManager({ dataDir: dir }, undefined, background)
   const gate = '<div data-e2e="captcha-dialog">安全验证</div>'
   const normal = '<main><article data-e2e="feed-active-video" data-aweme-id="771"><p data-e2e="video-desc">已显示的推荐</p></article></main>'
   const feedPath = '/aweme/v1/web/tab/feed'
-  let normalLoads = 0, apiRequests = 0, serverChallenge = false
+  let apiRequests = 0, serverChallenge = false
   const wired = new WeakSet(), reads = []
   async function attach(page, manual) {
     if (wired.has(page)) return
@@ -75,23 +76,25 @@ test('manual confirmation keeps the real headed PID, tab and displayed document;
     await serve(page, url => {
       if (url.pathname === feedPath) {
         apiRequests++
-        return { status_code: 1, verify_required: true }
+        return serverChallenge ? { status_code: 1, verify_required: true } :
+          { aweme_list: [{ aweme_id: '771', video: { duration: 1000 } }] }
       }
       if (url.pathname !== '/') return null
-      if (!manual) return gate
-      normalLoads++
-      if (serverChallenge) return normal + '<script>fetch("' + feedPath + '?ticket=private").then(r => r.json())</script>'
+      if (!manual) return '<script>if(localStorage.getItem("moyu-fixture-cleared")){' +
+        'fetch("' + feedPath + '?ticket=private").then(r => r.json())}else{' +
+        'document.addEventListener("DOMContentLoaded",()=>document.body.insertAdjacentHTML("beforeend",' + JSON.stringify(gate) + '))}</script>'
       return '<title>安全验证 - 抖音</title>' + gate + '<script>' +
         'window.fixtureDocument = crypto.randomUUID();' +
         'window.addEventListener("moyu-fixture-released", () => {' +
+        'localStorage.setItem("moyu-fixture-cleared","1");' +
         'document.querySelector("[data-e2e=captcha-dialog]").style.opacity = "0";' +
         'document.body.insertAdjacentHTML("beforeend",' + JSON.stringify(normal) + '); });</script>'
     })
   }
-  const host = createHost({ dataDir: dir }, { browser, readers: { async getFeed(page, limit, signal, displayed) {
+  const host = createHost({ dataDir: dir }, { browser, readers: { async getFeed(page, limit, signal) {
     await attach(page, false)
-    reads.push({ target: page.targetId, displayed })
-    return getFeed(page, limit, signal, displayed)
+    reads.push(page.targetId)
+    return getFeed(page, limit, signal)
   } } })
   let manualPid, manualPage
   try {
@@ -108,37 +111,68 @@ test('manual confirmation keeps the real headed PID, tab and displayed document;
     }, { mode: 'headed' })
     assert.equal((await host.handle('browser/verify', { id })).value.opened, true)
     assert.ok(await pollPage(manualPage, '!!window.fixtureDocument', new AbortController().signal))
-    const identity = () => manualPage.evaluate('({ document: window.fixtureDocument, userAgent: navigator.userAgent })')
-    const before = await identity()
     const active = await host.handle('browser/verify/finish', { id })
     assert.equal(active.error.code, 'moyu/verification-required')
     assert.equal(active.error.details.id, id)
+    const updated = host.handle('sidebar/updates', { sessionId: 'fixture', verificationVersion: active.error.details.version })
     await manualPage.evaluate('dispatchEvent(new Event("moyu-fixture-released"))')
-    const done = await host.handle('browser/verify/finish', { id })
-    assert.equal(done.value?.mode, 'headed', JSON.stringify(done.error))
+    assert.equal((await updated).value.verification, null)
     const feed = await host.handle('feed/list', { limit: 2 })
     assert.equal(feed.value?.items[0].awemeId, '771', JSON.stringify(feed.error))
-    assert.deepEqual(reads.at(-1), { target: manualPage.targetId, displayed: true })
-    assert.equal(await browser.run(r => r.child.pid), manualPid)
-    assert.deepEqual(await identity(), before)
-    assert.equal(normalLoads, 1)
+    assert.equal(manualPage.signal.aborted, true)
+    assert.notEqual(reads.at(-1), manualPage.targetId)
+    assert.equal(browser.mode, background)
+    const state = await browser.run(async (r, signal) => ({ pid: r.child.pid,
+      pages: (await r.connection.send('Target.getTargets', {}, { signal })).targetInfos.filter(t => t.type === 'page') }))
+    if (background === 'background') {
+      assert.equal(state.pid, manualPid)
+      assert.deepEqual(state.pages, [])
+    }
     assert.equal((await host.handle('settings/status')).value.verification, null)
 
     serverChallenge = true
     const fresh = await host.handle('feed/list', {})
-    assert.equal(fresh.error?.code, 'moyu/verification-required', JSON.stringify({ fresh, normalLoads, apiRequests, reads }))
+    assert.equal(fresh.error?.code, 'moyu/verification-required', JSON.stringify({ fresh, apiRequests }))
     assert.notEqual(fresh.error.details.id, id)
-    assert.equal(fresh.error.details.opened, true)
+    assert.equal(fresh.error.details.opened, false)
     assert.deepEqual(fresh.error.details.reason, { source: 'response', match: feedPath })
     assert.doesNotMatch(JSON.stringify(fresh.error.details), /ticket|private/)
     const still = await host.handle('feed/list', {})
     assert.equal(still.error.details.id, fresh.error.details.id)
-    assert.equal(apiRequests, 1)
-    assert.equal((await host.handle('browser/verify/finish', { id: fresh.error.details.id })).value.mode, 'headed')
-    const rejectedAgain = await host.handle('feed/list', {})
-    assert.equal(rejectedAgain.error.code, 'moyu/verification-required')
     assert.equal(apiRequests, 2)
-    assert.deepEqual(reads.at(-1), { target: manualPage.targetId, displayed: false })
-    assert.equal(await browser.run(r => r.child.pid), manualPid)
+  } finally { await host.dispose(); await rm(dir, { recursive: true, force: true }) }
+})
+
+test('real Chrome leaves a pending website sign-in open and closes it after the account UI appears', {
+  skip: !chrome || !display, timeout: 30_000,
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'moyu-website-login-'))
+  const background = process.platform === 'darwin' ? 'background' : 'headless'
+  const browser = new BrowserManager({ dataDir: dir }, undefined, background)
+  const frames = createFrameBrowser({})
+  const host = createHost({ dataDir: dir }, { browser, frameBrowser: frames })
+  const markup = '<div role="dialog"><h2>扫码登录</h2></div>' +
+    '<script>window.addEventListener("moyu-fixture-signed-in",()=>{' +
+    'document.querySelector("[role=dialog]").remove();' +
+    'document.body.insertAdjacentHTML("beforeend",\'<p data-e2e="user-info">fixture</p>\'); });</script>'
+  try {
+    const page = await browser.run(async (r, signal) => {
+      const p = await r.primaryPage(signal)
+      await serve(p, url => url.pathname === '/user/self' ? markup : null)
+      return p
+    }, { mode: 'headed' })
+    assert.equal((await host.handle('browser/login')).value.mode, 'headed')
+    assert.equal((await host.handle('browser/login/status')).value.status, 'pending')
+    await frames.run((r, signal) => r.withPage(async p => {
+      assert.equal(r.mode, 'headless')
+      assert.notEqual(p.connection, page.connection)
+      assert.equal(await p.evaluate('document.visibilityState', signal), 'visible')
+    }, signal, { decodeVideo: true }))
+    assert.equal(page.signal.aborted, false)
+    const closed = new Promise(resolve => page.signal.addEventListener('abort', resolve, { once: true }))
+    await page.evaluate('dispatchEvent(new Event("moyu-fixture-signed-in"))')
+    await closed
+    assert.equal((await browser.run(r => r.mode)), background)
+    assert.equal((await host.handle('browser/login/status')).value.status, 'ready')
   } finally { await host.dispose(); await rm(dir, { recursive: true, force: true }) }
 })

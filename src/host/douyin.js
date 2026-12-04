@@ -2,7 +2,6 @@ import { MoyuError } from './errors.js'
 import { ORIGIN, pollPage, readPageData } from './page-data.js'
 import { isMediaUrl } from './proxy.js'
 import { feedPath, feedReader, playbackSources } from './feed-page.js'
-import { renderedComments } from './comment-page.js'
 
 function text(value) {
   return typeof value === 'string' ? value : ''
@@ -21,7 +20,7 @@ function idText(value) {
 export const validAwemeId = value => typeof value === 'string' && /^\d{1,24}$/.test(value)
 
 function author(user) {
-  return { id: idText(user?.sec_uid || user?.uid || user?.secUid), nickname: text(user?.nickname) }
+  return { id: idText(user?.sec_uid || user?.uid || user?.secUid || user?.open_uid), nickname: text(user?.nickname) }
 }
 
 function urls(address) {
@@ -151,20 +150,6 @@ export function videoDetail(page, id, signal) {
       return parseFeed({ aweme_list: [{ aweme_id: id, desc: facts.title, author: { nickname: facts.author }, video: {
         play_addr: [facts.url], cover: [facts.cover], duration: facts.duration,
       } }] })[0]
-    },
-  }, signal)
-}
-
-export function getComments(page, id, limit, signal) {
-  if (!validAwemeId(id)) throw new MoyuError('invalid-input', '视频 ID 必须是十进制字符串。')
-  const select = json => ({ items: parseComments(json, id, limit), sort: 'likes_on_page' })
-  return readPageData(page, {
-    url: ORIGIN + '/video/' + id,
-    matches: url => /^\/aweme\/v1\/web\/comment\/list\/?$/.test(url.pathname) && url.searchParams.get('aweme_id') === id,
-    select,
-    afterNavigate: async (target, active) => {
-      const json = await renderedComments(target, id, active)
-      return json && select(json)
     },
   }, signal)
 }

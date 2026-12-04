@@ -180,12 +180,10 @@ export class SiteChallenge extends MoyuError {
 
 export class Verification {
   #pending
-  #continued
   #version = randomUUID()
 
   constructor(onChange = () => {}) { this.onChange = onChange }
   get version() { return this.#version }
-  get readOwner() { return this.#continued?.pinNextRead ? this.#continued.browser : undefined }
   get status() {
     const p = this.#pending
     return p ? { id: p.id, kind: p.kind, opened: !!p.window && !p.window.signal.aborted,
@@ -198,31 +196,32 @@ export class Verification {
 
   #rememberWindow(record, running, page) {
     record.unwatch?.()
+    const observer = new AbortController()
     record.browser = running
     record.window = page
     record.windowIssue = undefined
     record.openedOnce = true
     const closed = () => {
+      observer.abort()
       record.windowIssue = 'closed'
       record.unwatch = null
       record.window = null
       record.browser = null
-      if (this.#continued === record) this.#continued = null
       if (this.#pending === record) this.#changed()
     }
     page.signal.addEventListener('abort', closed, { once: true })
-    record.unwatch = () => page.signal.removeEventListener('abort', closed)
+    record.unwatch = () => {
+      observer.abort()
+      page.signal.removeEventListener('abort', closed)
+    }
+    return observer.signal
   }
 
-  capture(error, running, page) {
+  capture(error) {
     if (!(error instanceof SiteChallenge) || !error.pageUrl || !kinds.includes(error.kind)) throw error
     if (!this.#pending) {
-      const same = page && this.#continued?.browser === running && this.#continued.window === page && !page.signal.aborted
-      this.#continued?.unwatch?.()
-      this.#continued = null
       this.#pending = { id: randomUUID(), kind: error.kind, reason: error.reason, url: error.pageUrl,
         needsServerRead: error.reason?.source === 'response' }
-      if (same) this.#rememberWindow(this.#pending, running, page)
       this.#changed()
     }
     this.guard()
@@ -247,14 +246,23 @@ export class Verification {
       if (p.window !== page) await page.navigate(p.url, active)
       await showBrowserPage(running, page, active)
       if (p.window !== page) {
-        this.#rememberWindow(p, running, page)
+        const observing = this.#rememberWindow(p, running, page)
         this.#changed()
+        void this.#observe(browser, p, page, observing)
       }
       return this.status
     }, { mode: 'headed', signal, beforeStart: () => this.#match(id) })
   }
 
-  async finish(browser, id, signal, onConfirmed) {
+  async #observe(browser, record, page, observing) {
+    while (!observing.aborted) {
+      await delay(3000, undefined, { signal: observing }).catch(() => {})
+      if (observing.aborted) return
+      await this.finish(browser, record.id, page.signal, true).catch(() => {})
+    }
+  }
+
+  async finish(browser, id, signal, automatic = false) {
     const record = this.#match(id)
     const requireWindow = () => {
       this.#match(id)
@@ -265,14 +273,19 @@ export class Verification {
     }
     requireWindow()
     try {
-      return await browser.run(async (running, active) => {
-        const state = await inspectAfterConfirmation(record.window, active)
+      const page = record.window
+      const confirmed = await browser.run(async (_, active) => {
+        const state = await inspectAfterConfirmation(page, active)
         active.throwIfAborted()
         requireWindow()
         if (state?.gate) {
-          record.kind = state.gate.kind
-          record.reason = state.gate.reason
-          this.#changed()
+          record.observedGate = true
+          if (record.kind !== state.gate.kind || record.reason?.source !== state.gate.reason?.source ||
+              record.reason?.match !== state.gate.reason?.match) {
+            record.kind = state.gate.kind
+            record.reason = state.gate.reason
+            this.#changed()
+          }
           this.guard()
         }
         if (!state?.official || !state.ready) {
@@ -286,14 +299,15 @@ export class Verification {
           }
           throw new MoyuError('verification-page-unavailable', '请回到验证窗口中的抖音页面，待页面加载完成后再继续。', { details: this.status })
         }
-        await onConfirmed?.(running.mode, active)
-        this.#continued = record
-        record.pinNextRead = true
-        record.preferDisplayedFeed = true
+        // A server-only gate may leave an otherwise ordinary page on screen.
+        // Keep that window open until the user confirms it if no challenge was seen there.
+        if (automatic && record.needsServerRead && !record.observedGate) return false
+        record.unwatch?.()
         this.#pending = undefined
         this.#changed()
-        return { mode: running.mode, verificationVersion: this.version }
-      }, { existing: record.browser, signal, beforeStart: requireWindow })
+        return this.version
+      }, { existing: record.browser, signal, beforeStart: requireWindow, finishedPage: done => done && page })
+      return confirmed ? { mode: browser.mode, verificationVersion: confirmed } : null
     } catch (error) {
       signal?.throwIfAborted()
       if (error.code === 'browser-disconnected' || error.name === 'AbortError') requireWindow()
@@ -301,21 +315,8 @@ export class Verification {
     }
   }
 
-  // Only ordinary site reads borrow the user's confirmed tab. Other operations
-  // retain their own targets, including writes and the local video decoder.
-  readWindow(running, feed) {
-    const record = this.#continued
-    if (!record?.window || record.browser !== running || record.window.signal.aborted) return null
-    if (record.preferDisplayedFeed && !feed && record.url === ORIGIN + '/?recommend=1') return null
-    record.pinNextRead = false
-    const displayedFeed = feed && record.preferDisplayedFeed && !record.needsServerRead
-    if (feed) record.preferDisplayedFeed = false
-    return { page: record.window, displayedFeed }
-  }
-
   dispose() {
     this.#pending?.unwatch?.()
-    this.#continued?.unwatch?.()
-    this.#pending = this.#continued = undefined
+    this.#pending = undefined
   }
 }
