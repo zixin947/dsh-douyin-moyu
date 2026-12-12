@@ -2,6 +2,7 @@ import { ORIGIN, pollPage, readPageData } from './page-data.js'
 import { pageChallenge, SiteChallenge } from './verification.js'
 import { validAwemeId } from './douyin.js'
 import { MoyuError } from './errors.js'
+import { websiteProfile } from './auth.js'
 
 const unavailable = () => new MoyuError('control-unavailable', '官网没有可确认的互动控件。')
 const actions = { like: '点赞', favorite: '收藏', comment: '发布评论' }
@@ -19,19 +20,21 @@ export function requireInteraction(config) {
   if (config.allowInteractions !== true) throw new MoyuError('interaction-disabled', '账号互动未获授权。插件配置 allowInteractions 默认为 false。')
 }
 
-export async function authorizedInteraction(args, exec, config, approval, perform) {
+export async function authorizedInteraction(args, exec, config, approval, perform, identify) {
   requireInteraction(config)
   exec.signal.throwIfAborted()
   validateInteraction(args)
   if (!approval || !exec.agent) throw new MoyuError('approval-unavailable', '当前会话无法确认这次互动。')
-  const reason = actions[args.action] + ' · ' + ORIGIN + '/video/' + args.awemeId +
+  const account = await identify?.(exec.signal)
+  const label = account ? '网页账号 ' + account.nickname + ' · ' + account.id.slice(-6) + '\n' : ''
+  const reason = label + actions[args.action] + ' · ' + ORIGIN + '/video/' + args.awemeId +
     (args.action === 'comment' ? '\n' + args.text.trim() : '')
   const outcome = await approval.request({ agent: exec.agent, callId: exec.callId, signal: exec.signal,
     toolName: 'douyin_interact', reason })
   exec.signal.throwIfAborted()
   if (outcome !== 'allowed-once') throw new MoyuError('interaction-denied', '这次互动未获批准。')
   requireInteraction(config)
-  return perform(args, exec.signal)
+  return perform(args, exec.signal, account)
 }
 
 function toggleOnPage(id, action, commit) {
@@ -54,7 +57,7 @@ function toggleOnPage(id, action, commit) {
   return 'off'
 }
 
-async function publishComment(page, id, text, signal, checkAllowed) {
+async function publishComment(page, id, text, signal, checkAllowed, checkAccount) {
   let submitted = false
   const correctPage = "location.origin === 'https://www.douyin.com' && location.pathname === '/video/" + id + "'"
   try {
@@ -85,6 +88,7 @@ async function publishComment(page, id, text, signal, checkAllowed) {
         }
         checkAllowed()
         await target.send('Input.insertText', { text }, active)
+        await checkAccount()
         checkAllowed()
         submitted = true
         const clicked = await target.evaluate(`(() => {
@@ -105,11 +109,16 @@ async function publishComment(page, id, text, signal, checkAllowed) {
   }
 }
 
-export async function performInteraction(page, args, signal, checkAllowed = () => {}) {
+export async function performInteraction(page, args, signal, checkAllowed = () => {}, approvedAccount) {
   validateInteraction(args)
   const { awemeId: id, action } = args
   checkAllowed()
-  if (action === 'comment') return publishComment(page, id, args.text.trim(), signal, checkAllowed)
+  async function checkAccount() {
+    if (approvedAccount && (await websiteProfile(page, signal, false)).id !== approvedAccount.id) {
+      throw new MoyuError('account-changed', '网页账号已经切换，请重新确认本次操作。')
+    }
+  }
+  if (action === 'comment') return publishComment(page, id, args.text.trim(), signal, checkAllowed, checkAccount)
   await page.navigate(ORIGIN + '/video/' + id, signal)
   const probe = commit => '(' + toggleOnPage.toString() + ')(' + [JSON.stringify(id), JSON.stringify(action), commit].join(',') + ')'
   const before = await pollPage(page, probe(false), signal)
@@ -117,6 +126,7 @@ export async function performInteraction(page, args, signal, checkAllowed = () =
   if (gate) throw new SiteChallenge(gate.kind, ORIGIN + '/video/' + id, gate.reason)
   if (!before) throw unavailable()
   if (before === 'on') return { status: 'already-applied' }
+  await checkAccount()
   checkAllowed()
   let clicked
   try { clicked = await page.evaluate(probe(true), signal) } catch { signal.throwIfAborted(); return { status: 'unconfirmed' } }

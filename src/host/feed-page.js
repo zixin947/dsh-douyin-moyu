@@ -42,7 +42,8 @@ export function hydratedFeed(root, limit, sources = playbackSources) {
         author: { sec_uid: short(author?.sec_uid || author?.secUid, 192), uid: scalar(author?.uid), nickname: short(author?.nickname, 128) },
         statistics: { digg_count: scalar(stats?.digg_count ?? stats?.diggCount), comment_count: scalar(stats?.comment_count ?? stats?.commentCount),
           share_count: scalar(stats?.share_count ?? stats?.shareCount) },
-        video: { duration: scalar(video.duration ?? row.duration), play_addr: media.flatMap(addresses).slice(0, 4),
+        video: { duration: scalar(video.duration ?? row.duration), play_addr: addresses(media[0]),
+          bit_rate: media.slice(1).map(address => ({ play_addr: addresses(address) })),
           cover: [video.cover, video.origin_cover, video.originCover, video.coverUrl].flatMap(addresses).slice(0, 2) } })
       if (result.length === limit) break
     }

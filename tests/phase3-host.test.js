@@ -123,7 +123,7 @@ test('Agent tools expose bounded structured video data, durable image blocks, ex
     },
   }
   const readComments = async () => { if (failComments) throw new MoyuError('site-denied', '站点拒绝'); return { items: [{ id: '1', text: '好看', digg: 2 }] } }
-  const media = { remember() {}, async framePage() { return 'fixture' } }
+  const media = { remember() {}, async address() {}, async framePage() { return 'fixture' } }
   const library = createLibrary({ dir, readers, comments: readComments, media, withPage: (s, fn) => fn({}, s) })
   t.after(() => library.dispose())
   const registered = new Map()

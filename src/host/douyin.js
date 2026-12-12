@@ -2,6 +2,7 @@ import { MoyuError } from './errors.js'
 import { ORIGIN, pollPage, readPageData } from './page-data.js'
 import { isMediaUrl } from './proxy.js'
 import { feedPath, feedReader, playbackSources } from './feed-page.js'
+import { visibleChallenge } from './verification.js'
 
 function text(value) {
   return typeof value === 'string' ? value : ''
@@ -55,7 +56,10 @@ export function parseFeed(json, limit = 20) {
     const id = idText(row?.aweme_id ?? row?.awemeId)
     if (!validAwemeId(id) || seen.has(id) || row.is_ads || row.isAds || !row.video) continue
     const video = row.video
-    const videoUrl = playbackSources(video).flatMap(urls).find(isMediaUrl) || null
+    // Only mirrors of one representation are interchangeable across Range reads.
+    const mirrors = playbackSources(video).map(address => urls(address).filter(isMediaUrl))
+      .find(group => group.length) || []
+    const [videoUrl = null, ...alternates] = [...new Set(mirrors)].slice(0, 4)
     const cover = [video.cover, video.origin_cover, video.dynamic_cover, video.originCover, video.coverUrl].flatMap(urls).find(coverUrl) || null
     const desc = text(row.desc) || text(row.title)
     const stat = row.statistics ?? row.stats ?? {}
@@ -65,7 +69,7 @@ export function parseFeed(json, limit = 20) {
         digg: count(stat.digg_count ?? stat.diggCount), comment: count(stat.comment_count ?? stat.commentCount),
         share: count(stat.share_count ?? stat.shareCount),
       },
-      videoUrl, coverUrl: cover, duration: count(video.duration ?? row.duration),
+      videoUrl, ...(alternates.length ? { alternates } : {}), coverUrl: cover, duration: count(video.duration ?? row.duration),
       watchUrl: ORIGIN + '/video/' + id,
     })
     seen.add(id)
@@ -88,6 +92,32 @@ export function parseComments(json, awemeId, limit = 20) {
     items.push({ id, text: row.text, author: author(row.user), digg: count(row.digg_count) })
   }
   return items.sort((a, b) => (b.digg ?? -1) - (a.digg ?? -1)).slice(0, limit)
+}
+
+// CLI 1.x no longer supplies "comment list". Read the first page delivered
+// to the selected video's official website, without replaying signed requests.
+export function websiteComments(page, id, signal) {
+  if (!validAwemeId(id)) throw new MoyuError('invalid-input', '视频 ID 无效。')
+  return readPageData(page, {
+    url: ORIGIN + '/video/' + id,
+    matches: url => /^\/aweme\/v1\/web\/comment\/list\/?$/.test(url.pathname) &&
+      url.searchParams.get('aweme_id') === id && (url.searchParams.get('cursor') || '0') === '0',
+    select: json => ({ items: parseComments(json, id, 50), source: 'website', sort: 'likes_on_page' }),
+    async afterNavigate(target, active) {
+      const status = await pollPage(target, `(() => {
+        if (location.origin !== 'https://www.douyin.com' || location.pathname !== '/video/${id}') return null
+        const gate = (${visibleChallenge})(true)
+        if (gate) return gate.kind
+        const list = document.querySelector('[data-e2e="comment-list"]')
+        const icon = document.querySelector('[data-e2e="feed-comment-icon"]')
+        if (!list && !icon) return null
+        if (list) list.scrollIntoView({ behavior: 'instant', block: 'center' })
+        if (!list?.childElementCount && icon?.getClientRects().length && icon.getAttribute('aria-expanded') !== 'true') icon.click()
+        return 'opened'
+      })()`, active, 5000)
+      if (status === 'not-logged-in') throw new MoyuError('website-comments-login', '请在抖音官网登录后查看评论。')
+    },
+  }, signal)
 }
 
 export function getFeed(page, limit, signal, displayedFeed = false) {

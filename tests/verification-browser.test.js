@@ -59,11 +59,14 @@ test('visible verification evidence distinguishes real gates from transparent, e
   } finally { await manager.dispose(); await rm(dir, { recursive: true, force: true }) }
 })
 
-test('real Chrome automatically closes an answered challenge window and still honors a new server challenge', {
-  skip: !chrome || !display, timeout: 50_000,
-}, async () => {
+for (const mode of process.platform === 'darwin' ? ['background', 'headless'] : ['headless']) {
+  test('real Chrome closes an answered challenge, returns to ' + mode + ' and honors a new server challenge', {
+    skip: !chrome || !display, timeout: 50_000,
+  }, () => checkVerification(mode))
+}
+
+async function checkVerification(background) {
   const dir = await mkdtemp(join(tmpdir(), 'moyu-verification-session-'))
-  const background = process.platform === 'darwin' ? 'background' : 'headless'
   const browser = new BrowserManager({ dataDir: dir }, undefined, background)
   const gate = '<div data-e2e="captcha-dialog">安全验证</div>'
   const normal = '<main><article data-e2e="feed-active-video" data-aweme-id="771"><p data-e2e="video-desc">已显示的推荐</p></article></main>'
@@ -127,7 +130,7 @@ test('real Chrome automatically closes an answered challenge window and still ho
     if (background === 'background') {
       assert.equal(state.pid, manualPid)
       assert.deepEqual(state.pages, [])
-    }
+    } else assert.notEqual(state.pid, manualPid)
     assert.equal((await host.handle('settings/status')).value.verification, null)
 
     serverChallenge = true
@@ -141,7 +144,7 @@ test('real Chrome automatically closes an answered challenge window and still ho
     assert.equal(still.error.details.id, fresh.error.details.id)
     assert.equal(apiRequests, 2)
   } finally { await host.dispose(); await rm(dir, { recursive: true, force: true }) }
-})
+}
 
 test('real Chrome leaves a pending website sign-in open and closes it after the account UI appears', {
   skip: !chrome || !display, timeout: 30_000,

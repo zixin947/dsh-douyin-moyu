@@ -12,6 +12,24 @@ const signedIn = { status: 'authenticated', loggedIn: true, user: { id: 'cli-acc
 const output = data => ({ stdout: JSON.stringify({ ok: true, data }) })
 const signal = new AbortController().signal
 
+test('renewal on CLI 1.x uses the remaining read-only command when profile has been retired', async () => {
+  let state = { ...guest, credential_status: 'expired' }
+  const seen = []
+  const cli = new OpenCli(async (_, args) => {
+    seen.push(args.join(' '))
+    if (args[0] === 'auth') return output(state)
+    if (args[0] === 'user') return { stdout: JSON.stringify({ ok: false, data: { err_no: 28001056 }, error: { code: 'API_ERROR' } }) }
+    if (args.join(' ') === 'video list --count 1') {
+      state = account
+      return output({ VideoList: [] })
+    }
+    assert.fail(args.join(' '))
+  })
+  assert.deepEqual(await cli.status(signal), signedIn)
+  assert.deepEqual(seen, ['auth status', 'user profile', 'video list --count 1', 'auth status'])
+  cli.dispose()
+})
+
 test('the installed CLI owns QR polling, refresh, and authorization across Host lifetimes', async t => {
   const cache = await mkdtemp(join(tmpdir(), 'moyu-cli-test-'))
   const qr = join(tmpdir(), 'douyin-login-moyu-test-' + process.pid + '.png')
@@ -83,7 +101,7 @@ test('comment drawer and scrolling comments use the official command with bound 
     source: 'comments', items: drawer.items.map(({ id, text }) => ({ id, text })),
   })
   const argv = ['comment', 'list', '--video-id', id, '--page-size', '2', '--page-token', '0']
-  assert.deepEqual(calls, [argv, argv])
+  assert.deepEqual(calls, [argv])
 })
 
 test('CLI credential and service errors remain distinct from an empty comment page', async () => {
@@ -99,4 +117,42 @@ test('CLI credential and service errors remain distinct from an empty comment pa
   await assert.rejects(refused.comments('27', 10, signal), { code: 'cli-comments-unavailable' })
   const empty = new OpenCli(async () => output({ result: { err_no: 0, data: { comments: null, has_more: 0 } } }))
   assert.deepEqual(await empty.comments('27', 10, signal), { items: [], sort: 'likes_on_page' })
+})
+
+test('expired credentials distinguish failed refresh, unavailable device, missing grant and confirmed reauthorization', async () => {
+  for (const code of ['AUTH_REFRESH_FAILED', 'AUTH_DEVICE_UNAVAILABLE', 'AUTH_SCOPE_INSUFFICIENT', 'AUTH_REQUIRED']) {
+    const cli = new OpenCli(async (_, args) => {
+      if (args[0] === 'auth') return output({ ...account, logged_in: false, credential_status: 'expired' })
+      return { failed: true, stdout: JSON.stringify({ ok: false, error: { code } }) }
+    })
+    if (code === 'AUTH_REQUIRED') assert.equal((await cli.status(signal)).reason, 'reauthorize')
+    else if (code === 'AUTH_SCOPE_INSUFFICIENT') assert.equal((await cli.status(signal)).reason, 'scope-required')
+    else await assert.rejects(cli.status(signal), { code: code === 'AUTH_REFRESH_FAILED' ? 'cli-refresh-failed' : 'cli-device-unavailable' })
+  }
+})
+
+test('the CLI adapter uses exact commands, checks business errors and never retries uncertain submissions', async () => {
+  const commands = []
+  const cli = new OpenCli(async (_, args) => {
+    commands.push(args)
+    const routes = {
+      'auth status': account, 'user profile': { UserInfo: { Nickname: '海风' } },
+      'video text': { result: { err_no: 0, data: { high_quality_text: '解说' } } },
+      'comment reply': { result: { err_no: 0, data: { comment: { cid: '1', aweme_id: '27', text: '你好' } } } },
+      'video upload': { video_id: 'media' }, 'video upload-image': { image: { image_id: 'image' } },
+      'video publish': { data: { item_id: '1234' } },
+    }
+    return output(routes[args.slice(0, 2).join(' ')])
+  })
+  assert.deepEqual(await cli.profile(signal), { id: 'cli-account', nickname: '海风' })
+  assert.equal(await cli.videoText('27', signal), '解说')
+  assert.equal((await cli.reply('27', '91', '你好', signal)).commentId, '1')
+  assert.deepEqual(commands.at(-1), ['comment', 'reply', '--video-id', '27', '--comment-id', '91', '--text', '你好', '--yes'])
+  assert.equal(await cli.upload('/fixture.mp4', false, signal), 'media')
+  assert.equal(await cli.upload('/fixture.png', true, signal), 'image')
+  assert.equal((await cli.publish({ video_id: 'media', text: '解说' }, signal)).itemId, '1234')
+  const refusal = new OpenCli(async () => output({ result: { err_no: 4, data: { item_id: 'wrong' } } }))
+  await assert.rejects(refusal.publish({}, signal), { code: 'cli-rejected' })
+  const uncertain = new OpenCli(async () => output({ result: { err_no: 0, data: {} } }))
+  await assert.rejects(uncertain.reply('27', '91', '你好', signal), { code: 'write-unconfirmed' })
 })

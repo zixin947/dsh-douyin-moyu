@@ -207,7 +207,7 @@ export class Verification {
       record.unwatch = null
       record.window = null
       record.browser = null
-      if (this.#pending === record) this.#changed()
+      if (this.#pending === record && !record.closing) this.#changed()
     }
     page.signal.addEventListener('abort', closed, { once: true })
     record.unwatch = () => {
@@ -302,13 +302,22 @@ export class Verification {
         // A server-only gate may leave an otherwise ordinary page on screen.
         // Keep that window open until the user confirms it if no challenge was seen there.
         if (automatic && record.needsServerRead && !record.observedGate) return false
-        record.unwatch?.()
-        this.#pending = undefined
-        this.#changed()
-        return this.version
+        record.closing = true
+        return true
       }, { existing: record.browser, signal, beforeStart: requireWindow, finishedPage: done => done && page })
-      return confirmed ? { mode: browser.mode, verificationVersion: confirmed } : null
+      if (!confirmed) return null
+      this.#match(id)
+      record.unwatch?.()
+      this.#pending = undefined
+      this.#changed()
+      return { mode: browser.mode, verificationVersion: this.version }
     } catch (error) {
+      record.closing = false
+      if (error.code === 'browser-busy' && this.#pending === record) {
+        record.windowIssue = 'close-failed'
+        this.#changed()
+        throw new MoyuError(error.code, error.message, { details: this.status })
+      }
       signal?.throwIfAborted()
       if (error.code === 'browser-disconnected' || error.name === 'AbortError') requireWindow()
       throw error

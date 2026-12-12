@@ -11,8 +11,10 @@ const path = () => z.string().pattern(pathPattern).default('')
 export const Config = z.object({
   executablePath: path().volatile().description('Chrome 或 Edge 可执行文件的绝对路径。留空自动查找。'),
   dataDir: path().description('插件私有数据目录。更改后需重新加载插件。'),
+  directDouyin: z.boolean().default(false).volatile().description('macOS 上仅让本插件直连抖音。使用默认网卡分配的 DNS 和本机出口。'),
   companionDefault: z.boolean().default(true).volatile().description('新打开的播放器默认跟随当前会话。'),
   allowInteractions: z.boolean().default(false).volatile().description('允许申请真实账号互动。每次操作仍需单独批准。'),
+  allowPublishing: z.boolean().default(false).volatile().description('允许在侧栏确认并上传、投稿自己的视频。'),
 })
 
 function read(value, fallback) {
@@ -36,8 +38,10 @@ export function runtimeConfig(input) {
   const config = {
     dataDir: directory('dataDir'),
     get executablePath() { return directory('executablePath') },
+    get directDouyin() { return flag('directDouyin', false) },
     get companionDefault() { return flag('companionDefault', true) },
     get allowInteractions() { return flag('allowInteractions', false) },
+    get allowPublishing() { return flag('allowPublishing', false) },
   }
   // Validate direct, non-Cordis callers at construction as well.
   for (const key of Object.keys(config)) void config[key]

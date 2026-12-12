@@ -57,6 +57,9 @@ export async function readPageData(page, { url, matches, select, afterNavigate, 
     })
   }
   const official = source => source?.origin === ORIGIN || (!!trace && source?.origin === 'https://douyin.com')
+  // The desktop site can serve its first-party JSON on www-hj while the
+  // document stays on www. Continue to check the exact route and resource type.
+  const apiOrigin = source => official(source) || source?.origin === 'https://www-hj.douyin.com'
   function observe(source) {
     if (!trace || source?.protocol !== 'https:' || !(source.hostname === 'douyin.com' || source.hostname.endsWith('.douyin.com')) || !/^\/aweme\/v\d+\/web\//.test(source.pathname)) return
     const path = (official(source) ? '' : source.origin) + routePath(source.pathname)
@@ -94,13 +97,13 @@ export async function readPageData(page, { url, matches, select, afterNavigate, 
       awaitingDocument = false
     }
     if (!currentLoader(loaderId)) return
-    if (requestId && (type === 'XHR' || type === 'Fetch' || (trace && type === 'Other')) && official(source) && matches(source)) pendingRequests.add(requestId)
+    if (requestId && (type === 'XHR' || type === 'Fetch' || (trace && type === 'Other')) && apiOrigin(source) && matches(source)) pendingRequests.add(requestId)
     else pendingRequests.delete(requestId)
     observe(source)
   }))
   off.push(page.on('Network.responseReceived', ({ requestId, frameId, loaderId, type, response }) => {
     const source = URL.parse(response.url)
-    if (!official(source) || !currentLoader(loaderId)) return
+    if (!(type === 'Document' ? official(source) : apiOrigin(source)) || !currentLoader(loaderId)) return
     observe(source)
     if (type === 'Document') {
       if (source.href !== intended && (!mainFrame || frameId !== mainFrame)) return
@@ -279,7 +282,10 @@ export async function readPageData(page, { url, matches, select, afterNavigate, 
   } catch (error) {
     active.throwIfAborted()
     if (trace && error?.code === 'timeout') throw timedOut()
-    if (trace && error?.code === 'navigation-failed') throw new MoyuError(error.code, error.message, { details: trace })
+    if (trace && error?.code === 'navigation-failed') {
+      if (error.details?.networkCode) trace.networkCode = error.details.networkCode
+      throw new MoyuError(error.code, error.message, { details: trace })
+    }
     throw error
   } finally {
     clearTimeout(timer)

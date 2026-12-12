@@ -16,6 +16,38 @@ const clip = { id: '81', awemeId: '81', desc: '潮水', title: '潮水', stats: 
   duration: 1000, watchUrl: 'https://www.douyin.com/video/81', videoUrl: 'https://v1.douyinvod.com/fixture.webm' }
 const raw = { aweme_id: '81', desc: clip.desc, author: { nickname: '作者' }, video: { duration: 1000 } }
 
+// Use the packaged Session Controller and attachment store. The final consumer
+// is an isolated in-memory Agent, so no account or model provider is contacted.
+async function confirmImageAdmission(load, ctx, frames) {
+  const { SessionController } = load('@deepseek-ai/dsh-api-session-controller')
+  const inbox = []
+  const agent = { id: 'fixture-session', session: { id: 'fixture-session', header: {}, seq: 0, snapshotEvents: () => [] },
+    inbox: { nextTurn: inbox, nextStep: [] }, model: { current: () => ({ provider: 'fixture', model: 'vision' }) },
+    followup: message => inbox.push(message) }
+  const dependencies = {
+    agents: { get: id => id === agent.id ? agent : undefined },
+    sessions: { get: id => id === agent.id ? agent.session : undefined },
+    fileUploads: { registerAgentResolver: () => () => {}, bindPrompt: () => ({ commit() {}, [Symbol.dispose]() {} }) },
+    sessionProjections: { register: () => ({}), onEventChanged() {} },
+    typert: { contexts: { configureHost() {} }, resources: { register() {} }, lookups: { configure() {} } },
+  }
+  for (const key of SessionController.inject) if (!ctx.get(key)) ctx.provide(key, dependencies[key] ?? {})
+  const controller = ctx.plugin(SessionController, {})
+  await controller.await()
+  const content = [{ type: 'text', text: '请点评这一段' },
+    ...frames.map(({ data, mediaType }) => ({ type: 'image', mediaType, data }))]
+  const receipt = await ctx.get('sessionController').prompt({
+    sessionId: agent.id, requestId: crypto.randomUUID(), mode: 'queue', content,
+  }, new AbortController().signal)
+  assert.equal(receipt.accepted, true)
+  assert.equal(inbox.length, 1)
+  assert.deepEqual(inbox[0].content.map(p => p.type), ['text', 'image', 'image', 'image'])
+  for (const part of inbox[0].content.slice(1)) {
+    const { data } = await ctx.get('attachments').readImage(part.attachment)
+    assert.ok(data.length > 100)
+  }
+}
+
 test('Chromium seeks three real frames from a ticket, and the installed native tool runtime emits readable DSH image attachments', {
   skip: !chrome || !process.env.MOYU_DSH_PACKAGE_JSON, timeout: 40_000,
 }, async () => {
@@ -63,6 +95,7 @@ test('Chromium seeks three real frames from a ticket, and the installed native t
       assert.equal(part.attachment.height, 64)
       assert.ok(image.data.length > 100)
     }
+    await confirmImageAdmission(load, ctx, frames)
     denied = true
     await assert.rejects(capture(), { code: 'media-unavailable' })
   } finally {

@@ -12,13 +12,13 @@ import { authorizedInteraction, performInteraction, requireInteraction } from '.
 import { ORIGIN, SiteChallenge, responseChallenge } from '../src/host/verification.js'
 import { readPageData } from '../src/host/page-data.js'
 
-test('native Config exposes three live fields, preserves the static profile and enforces strict inputs', () => {
+test('native Config exposes independent interaction and publishing flags and preserves the static profile', () => {
   assert.deepEqual(Object.keys(Config.dict).filter(key => Config.dict[key].meta.volatile).sort(),
-    ['allowInteractions', 'companionDefault', 'executablePath'])
+    ['allowInteractions', 'allowPublishing', 'companionDefault', 'directDouyin', 'executablePath'])
   assert.equal(Config[Symbol.for('schemastery')], true)
   const config = runtimeConfig(Config({ dataDir: tmpdir() }))
-  assert.deepEqual({ ...config }, { dataDir: tmpdir(), executablePath: '', allowInteractions: false, companionDefault: true })
-  for (const bad of [{ executablePath: 'bin/chrome' }, { dataDir: './shared' }, { allowInteractions: 'true' }, { companionDefault: 1 }]) {
+  assert.deepEqual({ ...config }, { dataDir: tmpdir(), executablePath: '', directDouyin: false, allowInteractions: false, allowPublishing: false, companionDefault: true })
+  for (const bad of [{ executablePath: 'bin/chrome' }, { dataDir: './shared' }, { directDouyin: 'true' }, { allowInteractions: 'true' }, { companionDefault: 1 }]) {
     assert.ok(Config['~standard'].validate(bad).issues)
     assert.throws(() => runtimeConfig(bad), { code: 'invalid-config' })
   }

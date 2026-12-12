@@ -67,6 +67,25 @@ export function showBrowserPage(browser, page, signal) {
   return browser.connection.send('Target.activateTarget', { targetId: page.targetId }, { signal })
 }
 
+// macOS can acknowledge target creation before the minimize animation has
+// finished. Keep the new target on about:blank until Chrome confirms its state.
+export async function waitForMinimized(connection, targetId, signal, timeoutMs = 1600) {
+  const until = Date.now() + timeoutMs
+  let requested = false
+  for (;;) {
+    signal?.throwIfAborted()
+    const { windowId, bounds } = await connection.send('Browser.getWindowForTarget', { targetId }, { signal })
+    if (bounds?.windowState === 'minimized') return
+    if (Date.now() >= until) throw new MoyuError('browser-background-unavailable', 'Chrome 无法以最小化模式打开后台页面。请更新浏览器后重试。')
+    if (!requested && Number.isInteger(windowId) && bounds?.windowState === 'normal') {
+      requested = true
+      await connection.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } }, { signal })
+        .catch(error => { if (error.code !== 'cdp-error') throw error })
+    }
+    await delay(60, undefined, { signal })
+  }
+}
+
 class RunningBrowser {
   #closing
 
@@ -127,16 +146,15 @@ class RunningBrowser {
       : { url: 'about:blank', background })
     let page
     try {
-      if (this.nativeBackground) {
-        const { bounds } = await this.connection.send('Browser.getWindowForTarget', { targetId }, { signal })
-        if (bounds?.windowState !== 'minimized') {
-          throw new MoyuError('browser-background-unavailable', 'Chrome 无法以最小化模式打开后台页面。请更新浏览器后重试。')
-        }
-      }
+      if (this.nativeBackground) await waitForMinimized(this.connection, targetId, signal)
       page = await this.attach(targetId, signal)
       return await operation(page)
     } finally {
-      try { await this.#closeTarget(targetId) } catch { /* The target or pipe may already be closed. */ }
+      try { await this.#closeTarget(targetId) } catch (error) {
+        // Do not replay a completed operation, especially a website write.
+        // The manager reaps the process once any manual window has been released.
+        if (!this.connection.signal.aborted) this.cleanupIssue = error.code || 'browser-busy'
+      }
       finally { page?.detach() }
     }
   }
@@ -201,7 +219,7 @@ class RunningBrowser {
   }
 }
 
-async function launch(config, mode, signal, backgroundMode) {
+async function launch(config, mode, signal, backgroundMode, endpoint) {
   const executable = await findExecutable(config)
   const dir = dataDirectory(config)
   const profile = join(dir, 'chrome-profile')
@@ -212,7 +230,8 @@ async function launch(config, mode, signal, backgroundMode) {
   const nativeBackground = backgroundMode === 'background' && mode !== 'headless'
   const child = spawn(executable, [
     '--user-data-dir=' + profile, '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check',
-    '--no-proxy-server', '--disable-background-networking', '--disable-sync', '--disable-session-crashed-bubble',
+    ...(endpoint ? ['--proxy-server=' + endpoint, '--disable-quic'] : ['--no-proxy-server']),
+    '--disable-background-networking', '--disable-sync', '--disable-session-crashed-bubble',
     ...(mode === 'headless' ? ['--headless=new', '--mute-audio'] : ['--autoplay-policy=document-user-activation-required']),
     nativeBackground ? '--no-startup-window' : 'about:blank',
   ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], windowsHide: mode !== 'headed' })
@@ -235,10 +254,13 @@ export class BrowserManager {
   #shutdown
   #removeListener
   #configuredPath
+  #endpoint
   #lastDisconnect = null
+  #lastCleanupIssue = null
 
-  constructor(config = {}, launchBrowser = launch, backgroundMode = 'headless') {
+  constructor(config = {}, launchBrowser = launch, backgroundMode = 'headless', direct) {
     this.config = config
+    this.direct = direct
     this.launchBrowser = launchBrowser
     this.backgroundMode = backgroundMode
   }
@@ -249,7 +271,7 @@ export class BrowserManager {
 
   get diagnostics() {
     return { mode: this.mode, activeExecutable: this.mode === 'stopped' ? null : this.#browser.executable ?? null,
-      lastDisconnect: this.#lastDisconnect }
+      lastDisconnect: this.#lastDisconnect, lastCleanupIssue: this.#lastCleanupIssue }
   }
 
   #enqueue(work) {
@@ -267,7 +289,11 @@ export class BrowserManager {
 
   async #ensure(mode, signal) {
     const path = this.config.executablePath || process.env.DSH_DOUYIN_BROWSER_PATH || ''
-    if (this.#browser && (this.mode === 'stopped' || path !== this.#configuredPath)) {
+    const endpoint = await this.direct?.endpoint()
+    signal.throwIfAborted()
+    if (this.#browser?.cleanupIssue) this.#lastCleanupIssue = this.#browser.cleanupIssue
+    if (this.#browser && (this.mode === 'stopped' || path !== this.#configuredPath || endpoint !== this.#endpoint ||
+        (this.#browser.cleanupIssue && this.mode !== 'headed'))) {
       await this.#retire(this.#browser)
     }
     if (this.#browser && mode && mode !== this.mode && !await this.#browser.switchMode?.(mode)) {
@@ -275,7 +301,8 @@ export class BrowserManager {
     }
     signal.throwIfAborted()
     if (this.#browser) return this.#browser
-    const browser = await this.launchBrowser(this.config, mode ?? this.backgroundMode, signal, this.backgroundMode)
+    const browser = await this.launchBrowser(this.config, mode ?? this.backgroundMode, signal, this.backgroundMode, endpoint)
+    this.#endpoint = endpoint
     this.#browser = browser
     this.#configuredPath = path
     const transport = browser.connection.signal
@@ -318,7 +345,18 @@ export class BrowserManager {
           continue
         }
         const page = finishedPage?.(value)
-        if (page && !await browser.finishManual?.(page)) await this.#retire(browser)
+        if (page) {
+          try {
+            if (!await browser.finishManual?.(page)) await this.#retire(browser)
+          } catch {
+            this.#lastCleanupIssue = 'manual-close'
+            throw new MoyuError('browser-busy', '验证已完成，浏览器窗口还未关闭，请重试。')
+          }
+        }
+        if (browser.cleanupIssue) {
+          this.#lastCleanupIssue = browser.cleanupIssue
+          if (browser.mode !== 'headed') await this.#retire(browser)
+        }
         return value
       }
     })

@@ -153,7 +153,9 @@ export class BrowserPage {
     const result = await this.send('Page.navigate', { url }, signal, timeoutMs)
     if (result.errorText || result.isDownload) {
       const reason = /^net::ERR_[A-Z0-9_]+$/.test(result.errorText) ? '（' + result.errorText + '）' : ''
-      throw new MoyuError('navigation-failed', '浏览器未能打开页面' + reason + '。')
+      const transient = /^net::ERR_(?:CONNECTION_(?:CLOSED|RESET|REFUSED|TIMED_OUT|FAILED)|NETWORK_CHANGED|INTERNET_DISCONNECTED|TIMED_OUT|NAME_NOT_RESOLVED|ADDRESS_UNREACHABLE|PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED)$/
+      const details = transient.test(result.errorText) ? { networkCode: result.errorText } : {}
+      throw new MoyuError('navigation-failed', '浏览器未能打开页面' + reason + '。', { details })
     }
   }
 }

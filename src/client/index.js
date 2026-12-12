@@ -8,13 +8,14 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale', 'sidebarRightTabs', 'connection', 'shortcuts', 'sessions'],
       async apply(ctx) {
-        const [model, ui, player, settings] = await Promise.all([
+        const [model, ui, player, settings, library, actions] = await Promise.all([
           require.async('./client.model.js'), require.async('./client.ui.js'), require.async('./client.player.js'), require.async('./client.settings.js'),
+          require.async('./client.library.js'), require.async('./client.actions.js'),
         ])
         const privacy = model.createPrivacy()
         const t = ctx.locale.bind(ns)
         const dictionaries = Object.fromEntries(Object.keys(ui.dictionaries).map(lang =>
-          [lang, { ...ui.dictionaries[lang], ...settings.dictionaries[lang] }]))
+          [lang, { ...ui.dictionaries[lang], ...settings.dictionaries[lang], ...library.dictionaries[lang], ...actions.dictionaries[lang] }]))
         ctx.effect(() => ctx.locale.register(ns, dictionaries))
         const call = model.createRpc(ctx.connection)
         const options = { call, privacy, shortcuts: ctx.shortcuts.catalog }
@@ -30,7 +31,7 @@ window.__ModuleLoader__.load({
           id, kind: 'douyin-moyu', keepMounted: true, title: () => t('title'),
           guide: [{ id: 'feed', order: 60, title: () => t('title'), description: () => t('guide'), icon: ui.Icon }],
         }))
-        const body = player.makeBody({ model, ui, ...options,
+        const body = player.makeBody({ model, ui, library, actions, ...options,
           binding: sessionId => ctx.sessions.binding(sessionId) })
         function Title({ useTabInfo, t }) {
           const { tab } = useTabInfo()

@@ -2,22 +2,42 @@ import { randomUUID } from 'node:crypto'
 import { MoyuError } from './errors.js'
 import { sessionKey } from './history.js'
 
-// Each session has one current recommendation. A hidden or closed tab catches
-// up when reopened. A cursor identifies an observation, not another session.
+// A delivery cursor is not an acknowledgement. A reopened tab can still
+// retrieve earlier recommendations that the user did not watch or dismiss.
 export class SidebarPush {
-  #latest = new Map()
+  #queues = new Map()
   #waiting = new Map()
   #lifetime = new AbortController()
 
   constructor(waitMs = 20_000) { this.waitMs = waitMs }
 
+  list(session) {
+    sessionKey(session)
+    const items = (this.#queues.get(session) ?? []).filter(row => Date.now() - row.createdAt < 15 * 60_000)
+    if (items.length) this.#queues.set(session, items)
+    else this.#queues.delete(session)
+    return items
+  }
+
+  acknowledge(session, id) {
+    if (typeof id !== 'string' || !id || id.length > 64) throw new MoyuError('invalid-input', '推荐标识无效。')
+    const queue = this.list(session).filter(item => item.id !== id)
+    if (queue.length) this.#queues.set(session, queue)
+    else this.#queues.delete(session)
+    for (const finish of this.#waiting.get(session) || []) finish(null)
+    return { queue }
+  }
+
   publish(session, clip, reason = '') {
     sessionKey(session)
     this.#lifetime.signal.throwIfAborted()
+    const queue = this.list(session)
+    const known = queue.find(row => row.clip.awemeId === clip.awemeId)
+    if (known) return { status: 'available', pushId: known.id, awemeId: clip.awemeId }
     const push = { id: randomUUID(), clip, reason, createdAt: Date.now() }
-    this.#latest.delete(session)
-    this.#latest.set(session, push)
-    if (this.#latest.size > 128) this.#latest.delete(this.#latest.keys().next().value)
+    this.#queues.delete(session)
+    this.#queues.set(session, [...queue, push].slice(-30))
+    if (this.#queues.size > 128) this.#queues.delete(this.#queues.keys().next().value)
     for (const finish of this.#waiting.get(session) || []) finish(push)
     return { status: 'available', pushId: push.id, awemeId: clip.awemeId }
   }
@@ -27,8 +47,9 @@ export class SidebarPush {
     if (after != null && (typeof after !== 'string' || after.length > 64)) throw new MoyuError('invalid-input', '推荐游标无效。')
     const active = signal ? AbortSignal.any([signal, this.#lifetime.signal]) : this.#lifetime.signal
     active.throwIfAborted()
-    const last = this.#latest.get(session)
-    if (last && last.id !== after && Date.now() - last.createdAt < 15 * 60_000) return { push: last }
+    const queue = this.list(session)
+    const next = queue[queue.findIndex(item => item.id === after) + 1]
+    if (next) return { push: next }
     if (immediate) return { push: null }
     const group = this.#waiting.get(session) || new Set()
     this.#waiting.set(session, group)
@@ -51,5 +72,5 @@ export class SidebarPush {
     for (const group of this.#waiting.values()) for (const finish of group) finish(null)
   }
 
-  dispose() { this.#lifetime.abort(); this.#latest.clear() }
+  dispose() { this.#lifetime.abort(); this.#queues.clear() }
 }

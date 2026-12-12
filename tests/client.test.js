@@ -8,7 +8,7 @@ const manifest = createRequire(import.meta.url)('dsh-douyin-moyu/package.json')
 const chunks = new Map()
 const entry = new URL(import.meta.resolve('dsh-douyin-moyu/client'))
 const window = { __ModuleLoader__: { load: registration => chunks.set(registration.chunk || 'entry', registration) } }
-for (const file of ['index.js', 'client.model.js', 'client.player.js', 'client.ui.js', 'client.settings.js']) {
+for (const file of ['index.js', 'client.model.js', 'client.player.js', 'client.ui.js', 'client.settings.js', 'client.library.js', 'client.actions.js']) {
   const source = await readFile(new URL(file, entry), 'utf8')
   new Function('window', 'document', source)(window, { documentElement: { lang: 'zh' } })
 }
@@ -402,6 +402,38 @@ test('a user-requested background retry replaces a hidden-tab timeout and clears
   assert.deepEqual(methods, ['auth/status', 'feed/list', 'browser/background', 'feed/list', 'media/url'])
 })
 
+test('only the visible failed startup can reconnect and a second failed navigation does not loop', async t => {
+  const pending = Promise.withResolvers()
+  let reads = 0, probes = 0
+  const player = new model.Player(async (method, args) => {
+    if (method === 'auth/status') return signedIn
+    if (method === 'feed/connection') return ++probes === 1 ? pending.promise : { reachable: true }
+    if (method === 'feed/list') {
+      if (++reads <= 2) throw Object.assign(new Error('connection closed'), { code: 'moyu/navigation-failed',
+        details: { requestedUrl: 'https://www.douyin.com/', networkCode: 'net::ERR_CONNECTION_CLOSED' } })
+      return { items: [clip('77')] }
+    }
+    if (method === 'media/url') return ticket(args.awemeId)
+    assert.fail(method)
+  })
+  t.after(() => player.stop())
+  await player.start(); await settle()
+  const first = new AbortController(), active = new AbortController()
+  const hidden = player.recoverConnection(first.signal)
+  first.abort()
+  pending.resolve({ reachable: true })
+  await hidden
+  assert.equal(reads, 1)
+  await player.recoverConnection(active.signal)
+  assert.equal(reads, 2)
+  assert.equal(player.state.feedDiagnostics.retryConnection, false)
+  await player.recoverConnection(active.signal)
+  assert.equal(probes, 2)
+  await player.fetchFeed(); await settle()
+  assert.equal(player.clip.awemeId, '77')
+  assert.equal(player.state.feedDiagnostics, null)
+})
+
 test('a delayed sidebar poll cannot restore a gate after Done has retried its read', async t => {
   const old = { id: 'old', kind: 'captcha', opened: true, version: 'open' }
   const poll = Promise.withResolvers()
@@ -511,4 +543,105 @@ test('a transient auth check preserves the confirmed playlist; explicit sign-out
   auth = { status: 'login_required' }
   await player.checkAuth()
   assert.equal(player.clip, undefined)
+})
+
+test('a missing grant or a temporary CLI refresh failure preserves web playback and rechecks only comments', async t => {
+  for (const code of ['cli-auth-required', 'cli-scope-required', 'cli-refresh-failed', 'cli-network']) {
+    let unavailable = true
+    const calls = []
+    const player = new model.Player(async (method, args) => {
+      calls.push(method)
+      if (method === 'auth/status') return signedIn
+      if (method === 'feed/list') return { items: [clip('51')] }
+      if (method === 'media/url') return ticket(args.awemeId)
+      if (method === 'comments/list' && unavailable) throw Object.assign(new Error('不可用'), { code: 'moyu/' + code })
+      if (method === 'comments/list') return { items: [{ id: '1', text: '恢复' }] }
+      assert.fail(method)
+    })
+    t.after(() => player.stop())
+    await player.start(); await settle()
+    const url = player.state.media.url
+    player.progress(15.4)
+    await player.showComments()
+    assert.equal(player.state.webOnly, true)
+    assert.equal(player.state.cliIssue.needsGrant, code === 'cli-auth-required' || code === 'cli-scope-required')
+    assert.equal(player.state.media.url, url)
+    unavailable = false
+    await player.checkAuth(); await settle()
+    assert.equal(player.state.cliIssue, null)
+    assert.equal(player.state.comments.items[0].text, '恢复')
+    assert.equal(player.view.positionMs, 15400)
+    assert.equal(calls.filter(m => m === 'feed/list').length, 1)
+    assert.equal(calls.filter(m => m === 'media/url').length, 1)
+  }
+})
+
+test('an offline CLI at startup offers working website playback and a bounded one-shot retry after 502', async t => {
+  const loads = []
+  const player = new model.Player(async (method, args) => {
+    if (method === 'auth/status') throw Object.assign(new Error('暂时无法续期'), { code: 'moyu/cli-refresh-failed' })
+    if (method === 'feed/list') return { items: [clip('81')] }
+    if (method === 'media/url') { loads.push(args); return ticket(String(loads.length)) }
+    if (method === 'media/status') return { httpStatus: null, relayStatus: 502, reason: 'media-timeout' }
+    assert.fail(method)
+  })
+  t.after(() => player.stop())
+  await player.start(); await settle()
+  assert.equal(player.state.webOnly, true)
+  assert.equal(player.state.media.status, 'ready')
+  player.progress(15.2)
+  await player.mediaError(player.state.media.url, 4); await settle()
+  assert.equal(player.view.positionMs, 15200)
+  assert.deepEqual(loads[1], { awemeId: '81', refresh: true })
+  await player.mediaError(player.state.media.url, 4)
+  assert.equal(loads.length, 2)
+  assert.equal(player.state.media.reason, 'media-timeout')
+})
+
+test('an evicted relay ticket is rechecked once before its TTL without forcing a website refresh', async t => {
+  const loads = []
+  const player = new model.Player(async (method, args) => {
+    if (method === 'auth/status') return { status: 'authenticated', loggedIn: true }
+    if (method === 'feed/list') return { items: [clip('81')] }
+    if (method === 'media/url') { loads.push(args); return ticket(String(loads.length)) }
+    if (method === 'media/status') return { httpStatus: null, relayStatus: null }
+    assert.fail(method)
+  })
+  t.after(() => player.stop())
+  await player.start(); await settle()
+  await player.mediaError(player.state.media.url, 4); await settle()
+  assert.deepEqual(loads[1], { awemeId: '81' })
+  await player.mediaError(player.state.media.url, 4); await settle()
+  assert.equal(loads.length, 2)
+})
+
+test('reopening an acknowledged recommendation queue cannot resurrect dismissed entries or switch sessions', async t => {
+  const a = { id: 'a', clip: clip('11') }, b = { id: 'b', clip: clip('22') }
+  const ack = [], updates = []
+  const player = new model.Player(async (method, args, signal) => {
+    if (method === 'sidebar/updates') {
+      const result = Promise.withResolvers()
+      updates.push(result)
+      signal.addEventListener('abort', () => result.resolve({}), { once: true })
+      return result.promise
+    }
+    if (method === 'sidebar/ack') { ack.push(args); return {} }
+    if (method === 'media/url') return ticket(args.awemeId)
+    assert.fail(method)
+  })
+  player.active = true
+  const ctrl = new AbortController()
+  const listener = player.listen('mine', ctrl.signal)
+  t.after(async () => { ctrl.abort(); await listener; player.stop() })
+  updates[0].resolve({ queue: [a, b], push: a })
+  await settle()
+  assert.equal(player.state.push.id, 'a')
+  player.dismissPush('mine')
+  updates[1].resolve({ queue: [a, b] })
+  await settle()
+  assert.equal(player.state.push.id, 'b')
+  player.acceptPush('mine')
+  assert.equal(player.clip.awemeId, '22')
+  assert.equal(player.state.queue.length, 0)
+  assert.deepEqual(ack, [{ sessionId: 'mine', id: 'a' }, { sessionId: 'mine', id: 'b' }])
 })

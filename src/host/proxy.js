@@ -32,9 +32,11 @@ function end(res, status, headers = {}) {
   res.end()
 }
 
-function directMediaRequest(agent, url, { method, headers, signal }) {
+async function directMediaRequest(agent, url, { method, headers, signal }, direct) {
+  const options = await direct?.options(new URL(url).hostname, signal)
+  signal.throwIfAborted()
   return new Promise((resolve, reject) => {
-    const req = request(url, { agent, method, headers, signal }, response => {
+    const req = request(url, { ...options, agent, method, headers, signal }, response => {
       const strategy = new ByteLengthQueuingStrategy({ highWaterMark: response.readableHighWaterMark })
       resolve({
         status: response.statusCode,
@@ -58,8 +60,8 @@ export class MediaProxy {
   // A DSH process can enable an environment proxy or replace its global fetch dispatcher.
   #agent = new Agent({ keepAlive: true, proxyEnv: {} })
 
-  constructor({ fetchMedia, now = Date.now } = {}) {
-    this.fetchMedia = fetchMedia ?? ((url, options) => directMediaRequest(this.#agent, url, options))
+  constructor({ fetchMedia, now = Date.now, direct } = {}) {
+    this.fetchMedia = fetchMedia ?? ((url, options) => directMediaRequest(this.#agent, url, options, direct))
     this.now = now
   }
 
@@ -81,6 +83,7 @@ export class MediaProxy {
       const reuse = previous?.url === video.videoUrl && previous.expires > this.now()
       if (reuse) this.#tickets.delete(previous.ticket)
       const entry = reuse ? previous : { id: video.id, url: video.videoUrl, ticket: randomBytes(24).toString('base64url') }
+      entry.alternates = (video.alternates || []).filter(isMediaUrl).slice(0, 3)
       entry.expires = this.now() + TTL
       this.#videos.set(entry.id, entry)
       this.#tickets.set(entry.ticket, entry)
@@ -124,7 +127,45 @@ export class MediaProxy {
   playbackStatus(id, ticket) {
     const entry = this.#tickets.get(ticket)
     if (!entry || entry.id !== id || entry.expires <= this.now()) return { httpStatus: null, relayStatus: null }
-    return { httpStatus: entry.httpStatus ?? null, relayStatus: entry.relayStatus ?? null }
+    return { httpStatus: entry.httpStatus ?? null, relayStatus: entry.relayStatus ?? null,
+      ...(entry.reason ? { reason: entry.reason } : {}) }
+  }
+
+  async #upstream(url, method, headers, signal) {
+    for (let hop = 0; hop <= 3; hop++) {
+      if (!isMediaUrl(url)) throw new MoyuError('media-redirect', '媒体跳转地址不可用。')
+      const response = await this.fetchMedia(url, { method, redirect: 'manual', credentials: 'omit', headers, signal })
+      if (!REDIRECTS.includes(response.status)) return response
+      const location = response.headers.get('location')
+      await response.body?.cancel()
+      url = location && URL.parse(location, url)?.href
+    }
+    throw new MoyuError('media-redirect', '媒体跳转次数过多。')
+  }
+
+  async #request(entry, method, headers, signal) {
+    const primary = entry.preferred || entry.url
+    const mirror = [entry.url, ...entry.alternates].find(url => url !== primary) || primary
+    for (const [attempt, url] of [primary, mirror].entries()) {
+      signal.throwIfAborted()
+      const deadline = new AbortController()
+      const timer = setTimeout(() => deadline.abort(), 12_000)
+      try {
+        const response = await this.#upstream(url, method, headers, AbortSignal.any([signal, deadline.signal]))
+        if (!attempt && [500, 502, 503, 504].includes(response.status)) {
+          await response.body?.cancel()
+          continue
+        }
+        return { response, url }
+      } catch (error) {
+        signal.throwIfAborted()
+        const timeout = deadline.signal.aborted || error.code === 'ETIMEDOUT'
+        const transient = timeout || ['ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE'].includes(error.code)
+        if (!attempt && transient) continue
+        if (error instanceof MoyuError) throw error
+        throw new MoyuError(timeout ? 'media-timeout' : 'media-connect', '媒体连接暂时不可用。')
+      } finally { clearTimeout(timer) }
+    }
   }
 
   async #serve(req, res) {
@@ -154,31 +195,21 @@ export class MediaProxy {
       if (req.headers['if-range']) headers['if-range'] = req.headers['if-range']
     }
     const client = new AbortController()
-    let upstreamStatus = null
-    res.once('finish', () => { entry.httpStatus = upstreamStatus; entry.relayStatus = res.statusCode })
+    let upstreamStatus = null, reason
+    res.once('finish', () => {
+      entry.httpStatus = upstreamStatus
+      entry.relayStatus = res.statusCode
+      entry.reason = reason
+    })
     res.once('close', () => client.abort())
     const signal = AbortSignal.any([client.signal, this.#lifetime.signal])
-    let url = entry.url
     let upstream
     try {
-      for (let hop = 0; hop <= 3; hop++) {
-        if (!isMediaUrl(url)) return end(res, 502)
-        const deadline = setTimeout(() => client.abort(), 12_000)
-        try {
-          upstream = await this.fetchMedia(url, {
-            method: req.method, redirect: 'manual', credentials: 'omit', headers, signal,
-          })
-        } finally {
-          clearTimeout(deadline)
-        }
-        if (!REDIRECTS.includes(upstream.status)) break
-        const location = upstream.headers.get('location')
-        await upstream.body?.cancel()
-        if (!location || hop === 3) return end(res, 502)
-        url = URL.parse(location, url)?.href
-      }
+      const result = await this.#request(entry, req.method, headers, signal)
+      upstream = result.response
       upstreamStatus = upstream.status
       if (upstream.status !== 200 && upstream.status !== 206) {
+        if (upstream.status >= 500) reason = 'media-upstream'
         const range = upstream.headers.get('content-range')
         return end(res, upstream.status >= 400 ? upstream.status : 502,
           upstream.status === 416 && range ? { 'content-range': range } : {})
@@ -186,11 +217,14 @@ export class MediaProxy {
       const type = upstream.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
       const encoding = upstream.headers.get('content-encoding')?.toLowerCase()
       if ((!type?.startsWith('video/') && type !== 'application/octet-stream') || (encoding && encoding !== 'identity')) {
+        reason = 'media-format'
         return end(res, 502)
       }
       if (upstream.status === 206 && !/^bytes \d+-\d+\/(?:\d+|\*)$/.test(upstream.headers.get('content-range'))) {
+        reason = 'media-range'
         return end(res, 502)
       }
+      entry.preferred = result.url
       const forwarded = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }
       for (const name of MEDIA_HEADERS) {
         const value = upstream.headers.get(name)
@@ -200,6 +234,12 @@ export class MediaProxy {
       if (req.method === 'HEAD' || !upstream.body) return res.end()
       res.setTimeout(30_000, () => client.abort())
       await pipeline(Readable.fromWeb(upstream.body), res, { signal })
+    } catch (error) {
+      if (!signal.aborted) {
+        reason = error instanceof MoyuError ? error.code : 'media-stream'
+        if (res.headersSent) Object.assign(entry, { reason, httpStatus: upstreamStatus, relayStatus: 502 })
+      }
+      throw error
     } finally {
       client.abort()
       if (upstream?.body && !upstream.body.locked) await upstream.body.cancel().catch(() => {})

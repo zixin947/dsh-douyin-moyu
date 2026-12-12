@@ -135,7 +135,7 @@ test('upstream redirects are revalidated, denied media stays denied, and HTML is
   assert.deepEqual(proxy.playbackStatus('999', ticket), { httpStatus: null, relayStatus: null })
   next = new Response('other', { headers: { 'content-type': 'text/html' } })
   assert.equal((await fetch(url)).status, 502)
-  assert.deepEqual(proxy.playbackStatus(video.id, ticket), { httpStatus: 200, relayStatus: 502 })
+  assert.deepEqual(proxy.playbackStatus(video.id, ticket), { httpStatus: 200, relayStatus: 502, reason: 'media-format' })
   assert.equal(calls.length, 3)
 })
 

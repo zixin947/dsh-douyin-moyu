@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
       const lifetime = new AbortController()
       let info = { tab: { title: '抖音', visible: true, signal: lifetime.signal } }
       let statuses = new Map([['mine', { running: false }], ['elsewhere', { running: true }]])
-      let loggedIn = false, feedTimeout = false
+      let loggedIn = false, feedTimeout = false, offlineOnce = false
       let recommendation = null
       const trace = [], prompts = [], saves = []
       let settingsState = { status: 'ready', writable: true, revision: 1,
@@ -52,6 +52,11 @@ window.__ModuleLoader__.load({
           author: { nickname: '测试作者' }, stats: { digg: 14 + i }, duration: 1000,
           watchUrl: 'https://www.douyin.com/video/' + id }))
         const key = method.slice('douyin-moyu/'.length)
+        if (key === 'feed/list' && offlineOnce && !feedTimeout) {
+          offlineOnce = false
+          return { ok: false, error: { code: 'moyu/navigation-failed', message: '断线',
+            details: { requestedUrl: 'https://www.douyin.com/', networkCode: 'net::ERR_CONNECTION_CLOSED' } } }
+        }
         if (key === 'feed/list' && feedTimeout) {
           feedTimeout = false
           return { ok: false, error: { code: 'moyu/data-unavailable', message: '抖音推荐页未返回可识别的视频。',
@@ -81,13 +86,22 @@ window.__ModuleLoader__.load({
         const comments = Array.from({ length: 12 }, (_, i) => ({ id: String(i), text: i === 0 ? '这是一条热评' : '视频' + params.awemeId + '的评论' + i,
           author: { nickname: '观众' }, digg: 12 - i }))
         const values = {
-          'settings/status': { executable: '/fixture/Chrome', profilePath: '/fixture/private/chrome-profile', profileExists: true,
+          'settings/status': { directAvailable: true, executable: '/fixture/Chrome', profilePath: '/fixture/private/chrome-profile', profileExists: true,
             mode: verification?.opened ? 'headed' : 'headless', verification },
           'preferences/export': { count: 2 }, 'preferences/import': { count: 1 },
           'browser/verify': verification, 'browser/verify/finish': { mode: 'headed', verificationVersion },
           'auth/status': auth, 'auth/login': pending, 'auth/complete': loggedIn ? auth : pending,
-          'browser/background': { mode: 'headless' }, 'feed/list': { items: clips },
-          'comments/list': { items: comments },
+          'browser/background': { mode: 'headless' }, 'feed/list': { items: clips }, 'feed/connection': { reachable: true },
+          'comments/list': { items: params.parentId ? [{ id: '100', text: '这是楼中楼', author: { nickname: '小鱼' } }] : comments },
+          'catalog/list': { items: [{ ...clips[0], title: '来自' + params.source }] },
+          'account/cli': { label: '测试号' },
+          'history/list': { items: [{ ...clips[0], watchedAt: Date.now(), viewId: 'first', positionMs: 500, review: '小鱼在游泳' }] },
+          'history/resume': { ...clips[0], positionMs: 500 },
+          'draft/begin': { id: 'only-draft' }, 'draft/status': { text: '来自本会话的草稿' },
+          'reply/preview': { account: '测试号', id: 'reply', text: params.text },
+          'publish/preview': { account: '测试号', id: 'publish', text: params.text },
+          'publish/chunk': { offset: params.offset + (params.bytes ? atob(params.bytes).length : 0) },
+          'action/confirm': { status: params.step === 'upload' ? 'uploaded' : 'submitted' },
           'danmaku/list': { source: 'comments', items: comments.map(({ id, text }) => ({ id, text })) },
           'media/url': { expiresAt: Date.now() + 60_000, url: location.origin + '/media/' + (params.awemeId || '').padStart(32, 'a') },
           'sidebar/updates': { push: params.after === recommendation?.id ? null : recommendation, verification, verificationVersion },
@@ -98,6 +112,7 @@ window.__ModuleLoader__.load({
           canvas.width = 18; canvas.height = 32
           canvas.getContext('2d').drawImage(document.querySelector('video'), 0, 0, 18, 32)
           return { ok: true, value: { video: clips.find(c => c.awemeId === params.awemeId), comments: values['comments/list'].items, issues: [],
+            positionMs: params.positionMs, transcript: params.positionMs != null ? '这一段的正文' : undefined,
             frames: [{ mediaType: 'image/jpeg', timeMs: 500, data: canvas.toDataURL('image/jpeg').split(',')[1] }] } }
         }
         return { ok: true, value: values[method.slice('douyin-moyu/'.length)] }
@@ -130,6 +145,7 @@ window.__ModuleLoader__.load({
         },
         login() { loggedIn = true },
         missFeed() { feedTimeout = true },
+        disconnectOnce() { offlineOnce = true },
         recommend(id) { recommendation = { id: 'push-test', reason: '一起看', clip: { awemeId: id, title: '大海', author: { nickname: '作者' } } } },
         session(id, status) { statuses = new Map(statuses).set(id, status); notify() },
         visible(value) { info = { tab: { ...info.tab, visible: value } }; notify() },

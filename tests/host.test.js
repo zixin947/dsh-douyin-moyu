@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { checkFeedConnection } from '../src/host/connectivity.js'
 import { apply, channel, createHost, inject, namespace } from 'dsh-douyin-moyu'
 
 test('official playback opens only the selected known video on user request and ignores untrusted watch URLs', async t => {
@@ -38,6 +40,7 @@ test('RPC validates payloads and cancellation before touching the browser', asyn
   const host = createHost({}, { browser: { run() { throw Error('should not run') }, dispose() {} } })
   t.after(() => host.dispose())
   for (const [method, payload] of [
+    ['feed/connection', { host: 'example.invalid' }],
     ['feed/list', { limit: 0 }], ['feed/list', { limit: 31 }], ['comments/list', { awemeId: 7381234567890123456 }],
     ['danmaku/list', { awemeId: '1', limit: 51 }], ['danmaku/list', { awemeId: '../account' }],
     ['comments/list', { awemeId: '../42' }], ['media/url', { url: 'https://untrusted.invalid' }],
@@ -46,6 +49,42 @@ test('RPC validates payloads and cancellation before touching the browser', asyn
     assert.equal((await host.handle(method, payload)).error.code, 'moyu/invalid-input')
   }
   assert.equal((await host.handle('feed/list', {}, AbortSignal.abort())).error.code, 'moyu/cancelled')
+})
+
+test('feed recovery verifies only the official TLS origin, closes on abort and reports no addresses', async () => {
+  for (const condition of ['authorized', 'unauthorized', 'closed', 'offline', 'abort']) {
+    const controller = new AbortController()
+    const socket = new EventEmitter()
+    let closed = 0
+    socket.destroy = () => { closed++; socket.emit('close') }
+    const reply = checkFeedConnection(controller.signal, options => {
+      assert.deepEqual(options, { host: 'www.douyin.com', port: 443, servername: 'www.douyin.com', rejectUnauthorized: true })
+      return socket
+    })
+    socket.authorized = condition === 'authorized'
+    socket.remoteAddress = socket.authorized ? '192.0.2.1' : '198.19.2.1'
+    socket.emit('connect')
+    if (condition === 'abort') {
+      controller.abort()
+      await assert.rejects(reply, { name: 'AbortError' })
+    } else {
+      if (condition === 'closed') socket.emit('close')
+      else if (condition === 'offline') socket.emit('error', new Error('private details'))
+      else socket.emit('secureConnect')
+      assert.deepEqual(await reply, { reachable: socket.authorized, virtualAddress: !socket.authorized })
+    }
+    assert.equal(closed, 1)
+  }
+})
+
+test('multiple visible tabs share just one reachability check, with no Chrome launch', async t => {
+  let attempts = 0
+  const host = createHost({}, { checkFeedConnection: () => { attempts++; return { reachable: true, virtualAddress: false } } })
+  t.after(() => host.dispose())
+  const checks = await Promise.all([host.handle('feed/connection'), host.handle('feed/connection')])
+  assert.equal(checks.every(r => r.value.reachable), true)
+  assert.equal((await host.handle('browser/status')).value.mode, 'stopped')
+  assert.equal(attempts, 1)
 })
 
 test('exact routes reject a wrong media type, malformed envelopes and oversized bodies', async t => {

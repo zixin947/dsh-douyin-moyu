@@ -62,9 +62,10 @@ test('the installed DSH settings service writes a real profile patch, updates Ho
     const settings = ctx.settings, before = describe()
     const owner = [...ctx.loader.entries()].find(e => e.options.id === ns).fiber
     assert.equal(before.autoGenerate, false)
-    assert.deepEqual(before.value, { executablePath: '', companionDefault: true, allowInteractions: false })
+    assert.deepEqual(before.value, { executablePath: '', directDouyin: false, companionDefault: true, allowInteractions: false, allowPublishing: false })
     const route = routes.get('/api/douyin-moyu/settings/status')
     await settings.mutate(ns, [{ op: 'set', path: ['companionDefault'], value: false },
+      { op: 'set', path: ['directDouyin'], value: true },
       { op: 'set', path: ['allowInteractions'], value: true }, { op: 'set', path: ['executablePath'], value: process.execPath }], before.revision)
     assert.equal([...ctx.loader.entries()].find(e => e.options.id === ns).fiber, owner)
     assert.equal(routes.get('/api/douyin-moyu/settings/status'), route)
@@ -72,6 +73,7 @@ test('the installed DSH settings service writes a real profile patch, updates Ho
     assert.equal(effective.mode, 'stopped')
     assert.equal(effective.executable, process.execPath)
     assert.equal(effective.companionDefault, false)
+    assert.equal(effective.directDouyin, process.platform === 'darwin')
     assert.equal(effective.allowInteractions, true)
     const saved = await readFile(profile.patchPath, 'utf8')
     assert.match(saved, /companionDefault: false/)
@@ -82,6 +84,7 @@ test('the installed DSH settings service writes a real profile patch, updates Ho
     await ctx.fiber.dispose()
     await start()
     assert.equal((await diagnostics()).companionDefault, false)
+    assert.equal((await diagnostics()).directDouyin, process.platform === 'darwin')
     await ctx.settings.mutate(ns, [{ op: 'unset', path: ['allowInteractions'] }], describe().revision)
     assert.equal((await diagnostics()).allowInteractions, false)
   } finally {

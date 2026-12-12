@@ -73,7 +73,7 @@ test('offline archive contains only release files and cold-installs all Host and
         shortcuts: { register() {}, catalog: {} }, connection: {}, sidebarRightTabs: { register() {} },
         slots: { inject: (_seat, fn) => fn(), register: row => seats.push(row.name) } })
       assert.ok(seats.includes('plugins.row.config') && seats.includes('sidebar.right.pane.tab'))
-      assert.equal(chunks.size, 5)
+      assert.equal(chunks.size, 7)
       if (process.env.MOYU_DSH_PACKAGE_JSON) {
         const dsh = createRequire(process.env.MOYU_DSH_PACKAGE_JSON)
         const boot = dsh('@deepseek-ai/dsh-app-boot')

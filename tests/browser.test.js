@@ -2,9 +2,29 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PassThrough } from 'node:stream'
 import { join } from 'node:path'
-import { BrowserManager, dataDirectory, executableCandidates, findExecutable } from '../src/host/browser.js'
+import { BrowserManager, dataDirectory, executableCandidates, findExecutable, waitForMinimized } from '../src/host/browser.js'
 import { CdpConnection } from '../src/host/cdp.js'
 import { MAX_CDP_FRAME_BYTES } from '../src/host/read-limits.js'
+
+test('a new background target must finish minimizing before it can navigate', async () => {
+  let checks = 0, changes = 0
+  const connection = { async send(method, params) {
+    if (method === 'Browser.setWindowBounds') {
+      assert.deepEqual(params, { windowId: 51, bounds: { windowState: 'minimized' } })
+      changes++
+      return {}
+    }
+    assert.equal(method, 'Browser.getWindowForTarget')
+    assert.equal(params.targetId, 'blank')
+    return { windowId: 51, bounds: { windowState: ++checks === 3 ? 'minimized' : 'normal' } }
+  } }
+  await waitForMinimized(connection, 'blank', new AbortController().signal)
+  assert.equal(changes, 1)
+  assert.equal(checks, 3)
+  await assert.rejects(waitForMinimized(connection, 'blank', undefined, 0), { code: 'browser-background-unavailable' })
+  await assert.rejects(waitForMinimized(connection, 'blank', AbortSignal.abort()), { name: 'AbortError' })
+  assert.equal(changes, 1)
+})
 
 function transport(t, timeoutMs = 500) {
   const input = new PassThrough()

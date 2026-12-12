@@ -54,7 +54,7 @@ test('DSH WebServer and Connection admit the operator, deny unauthenticated RPC 
     await owner.await()
     const registry = ctx.get('tools')
     const toolNames = () => registry.schemas().map(t => t.name).filter(name => name.startsWith('douyin_')).sort()
-    assert.deepEqual(toolNames(), ['douyin_feed', 'douyin_history', 'douyin_inspect', 'douyin_interact', 'douyin_push_to_sidebar', 'douyin_search'])
+    assert.deepEqual(toolNames(), ['douyin_draft', 'douyin_feed', 'douyin_history', 'douyin_inspect', 'douyin_interact', 'douyin_push_to_sidebar', 'douyin_search'])
     const denied = await registry.execute({ calls: [{ id: 'fixture-denied', name: 'douyin_interact',
       arguments: JSON.stringify({ awemeId: '81', action: 'like' }) }], signal: new AbortController().signal })
     assert.equal(denied.results[0].result.isError, true)

@@ -10,7 +10,7 @@ window.__ModuleLoader__.load({
     }
     const isDocumentVisible = () => !document.hidden
 
-    function makeBody({ model, ui, call, privacy, shortcuts, binding }) {
+    function makeBody({ model, ui, library, actions, call, privacy, shortcuts, binding }) {
       const { Icon, css } = ui
       const subscribeShortcut = fn => shortcuts.subscribe(fn)
       const shortcut = () => shortcuts.getSnapshot().find(row => row.id === 'douyin-moyu.privacy')?.aria || ''
@@ -78,7 +78,8 @@ window.__ModuleLoader__.load({
         const [player] = useState(() => new model.Player(call))
         const state = useSyncExternalStore(player.subscribe, player.snapshot)
         const [policy, dispatch] = useReducer((p, action) => model.transition(p, action.type, action.activity), model.initialPolicy)
-        const decision = model.playback(policy, activity, visible, hidden || !!state.verification)
+        const [panel, setPanel] = useState(null)
+        const decision = model.playback(policy, activity, visible, hidden || !!state.verification || !!panel || !!state.cliLogin)
         const [attempt, retryPlay] = useReducer(n => n + 1, 0)
         const [blockedUrl, setBlockedUrl] = useState(null)
         const [progress, setProgress] = useState({ current: 0, total: 0 })
@@ -94,6 +95,7 @@ window.__ModuleLoader__.load({
         const returnToComments = useRef(false)
         const wasFocused = useRef(false)
         const clip = state.items[state.index]
+        const view = player.view
         const media = state.media
         const comments = state.comments
         const blocked = !!media.url && blockedUrl === media.url
@@ -105,6 +107,7 @@ window.__ModuleLoader__.load({
           if (privacy.snapshot()) {
             wasFocused.current = root.current?.contains(document.activeElement)
             pauseQuietly(video.current)
+            setPanel(null)
             if (player.snapshot().comments.open) player.closeComments()
           }
         }), [player])
@@ -137,6 +140,14 @@ window.__ModuleLoader__.load({
         }, [player, visible, hidden, tab.signal, state.cliLogin?.expiresAt])
 
         useEffect(() => {
+          if (!state.feedDiagnostics?.retryConnection || !visible || hidden || panel || state.cliLogin ||
+              state.verification || tab.signal.aborted) return
+          const controller = new AbortController()
+          void player.recoverConnection(AbortSignal.any([controller.signal, tab.signal]))
+          return () => controller.abort()
+        }, [player, visible, hidden, panel, state.feedDiagnostics, !!state.verification, !!state.cliLogin, tab.signal])
+
+        useEffect(() => {
           if (!visible || hidden || !state.loginOpen || state.verification || tab.signal.aborted) return
           const resume = () => void player.checkWebsiteLogin()
           const timer = setInterval(resume, 2000)
@@ -148,11 +159,11 @@ window.__ModuleLoader__.load({
         }, [player, visible, hidden, state.loginOpen, !!state.verification, tab.signal])
 
         useEffect(() => {
-          if (!danmakuOn || !clip?.awemeId || media.status !== 'ready' || state.auth !== 'authenticated' ||
+          if (!danmakuOn || !clip?.awemeId || media.status !== 'ready' || state.auth !== 'authenticated' || state.cliIssue ||
               !visible || hidden || tab.signal.aborted || state.verification) return
           void player.loadDanmaku()
           return () => player.suspendDanmaku()
-        }, [player, danmakuOn, clip?.awemeId, media.status, state.auth, visible, hidden, tab.signal, !!state.verification])
+        }, [player, danmakuOn, clip?.awemeId, media.status, state.auth, visible, hidden, tab.signal, !!state.verification, !!state.cliIssue])
 
         useLayoutEffect(() => {
           const el = video.current
@@ -211,6 +222,10 @@ window.__ModuleLoader__.load({
         }, [player, !!clip, hidden, visible, comments.open, !!state.verification])
 
         function keyDown(event) {
+          if (panel) {
+            if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setPanel(null) }
+            return
+          }
           if (hidden || state.verification || !visible || event.defaultPrevented || event.isComposing || event.nativeEvent?.isComposing ||
               event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.target.isContentEditable ||
               event.target.closest('input,textarea,select')) return
@@ -233,7 +248,8 @@ window.__ModuleLoader__.load({
           if (state.auth === 'checking') return notice(t('checking'), null, null, false, null, true)
           if (state.cliLogin) {
             return notice(t('loginTitle'), state.authError || t('loginHint'),
-              [button(t('check'), () => player.checkAuth(), { disabled: state.authBusy })], !!state.authError,
+              [button(t('check'), () => player.checkAuth(), { disabled: state.authBusy }),
+                button(t('continueWeb'), () => player.continueWatching())], !!state.authError,
               h('img', { className: 'dmy-auth-qr', src: state.cliLogin.qr, alt: t('loginQr') }))
           }
           const title = state.auth === 'unknown' ? 'unknown' : 'loginTitle'
@@ -243,12 +259,14 @@ window.__ModuleLoader__.load({
               { className: 'dmy-primary', disabled: state.authBusy }),
             button(t(checkFirst ? 'login' : 'check'), () => checkFirst ? player.openLogin() : player.checkAuth(),
               { className: 'dmy-ghost', disabled: state.authBusy }),
+            button(t('continueWeb'), () => player.continueWatching()),
           ], !!state.authError)
         }
         function feedDiagnostics() {
           const d = state.feedDiagnostics
           if (!d) return null
           return h('details', { className: 'dmy-diagnostics' }, h('summary', null, t('readDiagnostics')),
+            d.networkCode && h('p', null, d.networkCode),
             d.pageTitle && h('p', null, d.pageTitle),
             h('p', null, t(d.pageUrl ? 'pageAddress' : 'requestedAddress') + ' · ' + (d.pageUrl || d.requestedUrl)),
             h('p', null, t('apiPaths')), d.apiPaths?.length
@@ -268,7 +286,14 @@ window.__ModuleLoader__.load({
             ])
           }
           if (state.feed === 'error' || state.feed === 'empty') {
-            return notice(t(state.feed === 'empty' ? 'empty' : 'feedError'), state.feedError,
+            const connection = state.feedDiagnostics?.networkCode
+            const title = connection ? 'connectionLost' : state.feed === 'empty' ? 'empty' : 'feedError'
+            if (connection) {
+              const hint = t(state.virtualAddress ? 'virtualNetworkHint' : 'networkHint')
+              return notice(t(title), hint + (state.feedDiagnostics.retryConnection ? ' ' + t('reconnecting') : ''),
+                [feedRetry(true)], false, feedDiagnostics())
+            }
+            return notice(t(title), state.feedError,
               [feedRetry(true)], true, feedDiagnostics())
           }
           return notice(t('loadingFeed'), null, null, false, null, true)
@@ -279,8 +304,9 @@ window.__ModuleLoader__.load({
             if (media.httpStatus >= 400) reason = t('upstreamMediaError').replace('{status}', String(media.httpStatus))
             else if (media.relayStatus >= 400) reason = t('relayMediaError').replace('{status}', String(media.relayStatus))
             else if ([3, 4].includes(media.browserCode)) reason = t('mediaDecodeError')
+            if (media.reason) reason += ' · ' + t(media.reason)
             return notice(t('mediaError'), typeof media.openError === 'string' ? media.openError : reason, [
-              button(t('retry'), () => player.loadMedia(), { className: 'dmy-primary' }),
+              button(t('retry'), () => player.loadMedia(true), { className: 'dmy-primary' }),
               h('a', { className: 'dmy-link', href: model.watchUrl(clip), target: '_blank', rel: 'noopener noreferrer',
                 onClick: event => {
                   if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || media.openError) return
@@ -299,13 +325,19 @@ window.__ModuleLoader__.load({
               'aria-label': clip.desc || t('player'),
               onLoadedMetadata: event => {
                 const dur = event.currentTarget.duration
+                const resume = view?.positionMs / 1000
+                if (view === player.view && resume > 0 && resume < dur - 0.25) event.currentTarget.currentTime = resume
                 if (Number.isFinite(dur) && dur > 0) setProgress(p => ({ ...p, total: dur }))
               },
               onTimeUpdate: event => {
                 const el = event.currentTarget
+                if (view === player.view && el.readyState >= 1) player.progress(el.currentTime)
                 if (Number.isFinite(el.currentTime)) setProgress(p => ({ current: el.currentTime, total: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : p.total }))
               },
-              onPause: () => setPlayingUrl(null), onWaiting: () => setPlayingUrl(null), onSeeking: () => setPlayingUrl(null),
+              onPause: event => {
+                if (view === player.view && event.currentTarget.readyState >= 1) player.progress(event.currentTarget.currentTime, true)
+                setPlayingUrl(null)
+              }, onWaiting: () => setPlayingUrl(null), onSeeking: () => setPlayingUrl(null),
               onEnded: () => setPlayingUrl(null),
               onPlaying: () => {
                 setPlayingUrl(media.url)
@@ -322,12 +354,12 @@ window.__ModuleLoader__.load({
               h('div', { className: 'dmy-drawerbar' },
                 h('h3', null, t('comments')),
                 comments.status === 'ready' && h('span', { className: 'dmy-count-badge' }, String(comments.items.length)),
-                h('span', { className: 'dmy-status' }, t('commentOrder')),
+                h('span', { className: 'dmy-status' }, t(comments.source === 'website' ? 'websiteOrder' : 'commentOrder')),
                 iconButton(t('close'), 'close', dismiss, { ref: closeDrawer, className: 'dmy-push' })),
               comments.status === 'loading' && h('p', { className: 'dmy-note', role: 'status', style: { padding: '14px 0' } }, t('loadingComments')),
               comments.status === 'error' && h('div', { className: 'dmy-banner' }, h('span', { role: 'status' }, comments.message || t('commentsError')),
-                button(t('retry'), () => player.showComments(), { className: 'dmy-ghost' })),
-              comments.status === 'ready' && (comments.items.length ? h('ul', { className: 'dmy-comments' },
+                button(t('retry'), () => player.showComments(comments.next), { className: 'dmy-ghost' })),
+              comments.items.length > 0 && h('ul', { className: 'dmy-comments' },
                 ...comments.items.map(item => {
                   const name = item.author?.nickname || t('anonymous')
                   return h('li', { key: item.id },
@@ -336,8 +368,12 @@ window.__ModuleLoader__.load({
                       h('div', { className: 'dmy-meta' },
                         h('strong', null, name),
                         h('span', { className: 'dmy-stat dmy-push', title: t('likes') }, h(Icon, { name: 'heart', size: 13 }), count(item.digg))),
-                      h('p', null, item.text)))
-                })) : h('p', { className: 'dmy-note', role: 'status', style: { padding: '14px 0' } }, t('noComments')))))
+                      h('p', null, item.text),
+                      comments.source !== 'website' && h(actions.Discussion, { parent: item, clip, player, sessionId, call, binding, t })))
+                }),
+                comments.next && comments.status === 'ready' && h('li', null,
+                  button(t('more'), () => player.showComments(comments.next), { className: 'dmy-ghost' }))),
+              comments.status === 'ready' && !comments.items.length && h('p', { className: 'dmy-note', role: 'status' }, t('noComments'))))
         }
         const manualPlayback = !policy.follow || (policy.manualAt === activity && activity !== 'running')
         const phaseLabel = policy.paused ? 'manualPause' : manualPlayback ? 'manual' : activity === 'unknown' ? 'unknownActivity' : activity
@@ -357,22 +393,35 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', role: 'switch', 'aria-checked': policy.follow, title: t('followHint'),
                 onClick: () => dispatch({ type: 'follow' }) }, h(Icon, { name: 'follow', size: 14 }), t('follow')),
               h('span', { className: 'dmy-pill' }, h('span', { className: dotClass, 'aria-hidden': true }), t(phaseLabel)),
-              iconButton(t('hide'), 'eye', privacy.toggle, { ref: hide, className: 'dmy-push',
+              iconButton(t('library'), 'library', () => {
+                player.closeComments()
+                setPanel(panel ? null : sessionId ? 'recent' : 'search')
+              }, { className: 'dmy-push', 'aria-expanded': !!panel }),
+              iconButton(t('hide'), 'eye', privacy.toggle, { ref: hide,
                 title: [t('hide'), privacyKey].filter(Boolean).join(' · '), 'aria-keyshortcuts': privacyKey || undefined })),
+            panel && !state.verification && h(library.Library, { initial: panel, player, sessionId, binding, t, call,
+              queue: state.queue, actions, formatTime, onClose: () => { setPanel(null); root.current?.focus() } }),
+            state.webOnly && !state.cliLogin && h('div', { className: 'dmy-banner' },
+              h('span', { role: 'status' }, state.authError || state.cliIssue?.message || t('webOnly')),
+              state.cliIssue && !state.cliIssue.needsGrant
+                ? button(t('retryCli'), () => player.checkAuth(), { disabled: state.authBusy })
+                : button(t('login'), () => player.openLogin(), { disabled: state.authBusy })),
+            state.webOnly && state.cliLogin && !state.verification && h('div', { className: 'dmy-library' }, authView()),
             state.auth === 'authenticated' && state.loginOpen && clip && h('div', { className: 'dmy-banner' },
               button(t('background'), () => player.background(), { className: 'dmy-ghost', disabled: state.authBusy }),
               state.authError && h('span', { role: 'status' }, state.authError)),
             state.push && h('div', { className: 'dmy-banner' }, h('p', { role: 'status', className: 'dmy-caption dmy-push-note', title: state.push.clip.title },
               t('suggested') + ' · ' + (state.push.clip.title || state.push.clip.awemeId)),
               state.push.reason && h('p', { className: 'dmy-caption dmy-note dmy-push-note', title: state.push.reason }, state.push.reason),
-              button(t('watch'), () => player.acceptPush(), { className: 'dmy-primary', disabled: state.auth !== 'authenticated' }),
-              button(t('dismiss'), () => player.update({ push: null }), { className: 'dmy-ghost' })),
+              button(t('watch'), () => player.acceptPush(sessionId), { className: 'dmy-primary' }),
+              button(t('dismiss'), () => player.dismissPush(sessionId), { className: 'dmy-ghost' }),
+              state.queue.length > 1 && button(t('queue') + ' · ' + state.queue.length, () => setPanel('queue'))),
             state.verification ? notice(t(state.verification.kind === 'login-verification' ? 'verifyLogin' : 'verifyTitle'),
-              state.verifyError || t(({ closed: 'verifyClosed', 'left-site': 'verifyLeftSite' })[state.verification.windowIssue] || 'verifyHint'), [
+              state.verifyError || t(({ closed: 'verifyClosed', 'left-site': 'verifyLeftSite', 'close-failed': 'closedLater' })[state.verification.windowIssue] || 'verifyHint'), [
                 state.verification.opened && button(t('verifyFinish'), () => player.verify(true), { disabled: state.verifyBusy, key: 'finish', className: 'dmy-primary' }),
                 button(t(state.verification.opened ? 'verifyReturn' : 'verifyOpen'), () => player.verify(), {
                   disabled: state.verifyBusy, key: 'open', className: state.verification.opened ? 'dmy-ghost' : 'dmy-primary' }),
-              ], !!state.verifyError, state.verification.reason && h('small', { className: 'dmy-note' }, ui.verificationReason(t, state.verification.reason))) : state.auth !== 'authenticated' ? authView() : !clip ? feedView() : h(React.Fragment, null,
+              ], !!state.verifyError, state.verification.reason && h('small', { className: 'dmy-note' }, ui.verificationReason(t, state.verification.reason))) : state.auth !== 'authenticated' && !state.webOnly ? authView() : !clip ? feedView() : h(React.Fragment, null,
               (state.feed === 'error' || state.feed === 'no-more') && h('div', { className: 'dmy-banner', role: 'status' },
                 state.feedError || t(state.feed === 'no-more' ? 'noMore' : 'feedError'), feedRetry(false), feedDiagnostics()),
               h('div', { className: 'dmy-body' },
@@ -380,7 +429,7 @@ window.__ModuleLoader__.load({
                   h('div', { className: 'dmy-screen', ref: screen, onPointerDown: event => {
                     if (!event.target.closest('a,button,input')) root.current?.focus({ preventScroll: true })
                   } }, mediaView(),
-                    danmakuOn && media.status === 'ready' && (state.danmaku.items.length || comments.items.length
+                    danmakuOn && !state.webOnly && media.status === 'ready' && (state.danmaku.items.length || comments.items.length
                       ? h(DanmakuLayer, { key: clip.awemeId, items: state.danmaku.items.length ? state.danmaku.items : comments.items,
                         source: state.danmaku.items.length ? state.danmaku.source : 'comments',
                         paused: !decision.play || blocked || playingUrl !== media.url })
@@ -416,8 +465,12 @@ window.__ModuleLoader__.load({
                     h('div', { className: 'dmy-share-row' },
                       h('button', { type: 'button', className: 'dmy-share-chip',
                         onClick: () => player.shareCurrent(sessionId, binding),
-                        disabled: !sessionId || !['idle', 'error'].includes(state.share) },
+                        disabled: !sessionId || ['preparing', 'sending'].includes(state.share) || view?.sentPart === 'whole' },
                         h(Icon, { name: 'sparkle', size: 13 }), t('share')),
+                      h('button', { type: 'button', className: 'dmy-share-chip',
+                        onClick: () => player.shareCurrent(sessionId, binding, Math.round((video.current?.currentTime || 0) * 1000)),
+                        disabled: !sessionId || media.status !== 'ready' || ['preparing', 'sending'].includes(state.share) ||
+                          view?.sentPart === 'segment-' + Math.floor(progress.current) }, t('segment')),
                       state.share !== 'idle' && h('span', { className: 'dmy-share-status', role: 'status' },
                         state.share === 'error' ? (state.shareError || t('shareError')) :
                           [t(state.share === 'text-only' ? 'textOnly' : state.share), state.shareNote === 'model-no-image' ? t('modelText') : state.shareNote].filter(Boolean).join(' · ')),

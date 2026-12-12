@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { getFeed, parseComments, parseFeed, searchVideos, videoDetail } from '../src/host/douyin.js'
+import { getFeed, parseComments, parseFeed, searchVideos, videoDetail, websiteComments } from '../src/host/douyin.js'
 import { ORIGIN, readPageData } from '../src/host/page-data.js'
 import { MAX_JSON_BYTES, RESOURCE_BUFFER_BYTES } from '../src/host/read-limits.js'
 import { hydratedFeed } from '../src/host/feed-page.js'
+import { BrowserPage } from '../src/host/cdp.js'
 
 const id = '7381234567890123456'
 const raw = {
@@ -13,6 +14,20 @@ const raw = {
   video: { duration: 2500, cover: { url_list: ['https://p3.douyinpic.com/cover.jpg'] },
     play_addr: { url_list: ['https://unrelated.invalid/first', 'https://v1.douyinvod.com/clip.mp4'] } },
 }
+
+test('only transient navigation errors arm recovery and no arbitrary error text enters diagnostics', async () => {
+  for (const [errorText, transient] of [['net::ERR_CONNECTION_CLOSED', true], ['net::ERR_INTERNET_DISCONNECTED', true],
+    ['net::ERR_CERT_AUTHORITY_INVALID', false], ['net::ERR_BLOCKED_BY_CLIENT', false], ['net::ERR_ABORTED?private', false]]) {
+    const page = fixturePage((_p, url) => BrowserPage.prototype.navigate.call({ send: async () => ({ errorText }) }, url))
+    await assert.rejects(getFeed(page, 1, new AbortController().signal), error => {
+      assert.equal(error.code, 'navigation-failed')
+      assert.equal(error.details.networkCode, transient ? errorText : undefined)
+      assert.equal(error.details.requestedUrl, ORIGIN + '/')
+      assert.doesNotMatch(JSON.stringify(error.details) + error.message, /private/)
+      return true
+    })
+  }
+})
 
 test('feed preserves IDs and units, drops duplicates, marks missing fields and provides an official watch URL', () => {
   const [clip, missing] = parseFeed({ aweme_list: [null, raw, raw, { ...raw, is_ads: true }, { aweme_id: '22', video: {} }] })
@@ -68,6 +83,24 @@ function fixturePage(navigate, data = { aweme_list: [raw] }) {
     finish(requestId) { events.emit('Network.loadingFinished', { requestId, encodedDataLength: 128 }) },
   }
 }
+
+test('website comments accept only the exact first-party page, selected video and first cursor', async () => {
+  const path = '/aweme/v1/web/comment/list/?aweme_id=' + id
+  const page = fixturePage(p => {
+    for (const [key, url] of [
+      ['suffix', 'https://www-hj.douyin.com.invalid' + path], ['sibling', 'https://other.douyin.com' + path],
+      ['wrong', ORIGIN + path.replace(id, '81')], ['later', ORIGIN + path + '&cursor=20'],
+      ['right', 'https://www-hj.douyin.com' + path + '&cursor=0'],
+    ]) {
+      p.response(key, url)
+      p.finish(key)
+    }
+  }, { status_code: 0, comments: [{ aweme_id: id, cid: '77', text: '清早的海边' }] })
+  const result = await websiteComments(page, id, new AbortController().signal)
+  assert.equal(result.source, 'website')
+  assert.equal(result.items[0].text, '清早的海边')
+  assert.deepEqual(page.reads, ['right'])
+})
 
 // Put the useful fields last, so reading a truncated prefix cannot pass.
 function sizedJson(fields, bytes) {

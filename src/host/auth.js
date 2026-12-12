@@ -1,6 +1,7 @@
 import { showBrowserPage } from './browser.js'
 import { ORIGIN, pollPage } from './page-data.js'
-import { visibleChallenge } from './verification.js'
+import { SiteChallenge, visibleChallenge } from './verification.js'
+import { MoyuError } from './errors.js'
 
 const SELF_PAGE = ORIGIN + '/user/self'
 
@@ -35,4 +36,31 @@ function signedIn(inspect) {
 
 export function isWebsiteSignedIn(page, signal) {
   return page.evaluate('(' + signedIn + ')(' + visibleChallenge + ')', signal)
+}
+
+// Resolve the actual website account immediately before approval and again
+// on the action page. Do not compare website IDs with Open Platform OpenIDs.
+export async function websiteProfile(page, signal, navigate = true) {
+  if (navigate) await page.navigate(SELF_PAGE, signal)
+  const ready = await pollPage(page, "location.origin === 'https://www.douyin.com' && document.readyState !== 'loading'", signal)
+  if (!ready) throw new MoyuError('account-unknown', '无法确认当前网页账号。')
+  const state = await page.evaluate(`(async () => {
+    if (location.origin !== 'https://www.douyin.com') return null
+    const gate = (${visibleChallenge})(true)
+    if (gate) return { gate }
+    try {
+      const response = await fetch('/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383', {
+        credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(4000)
+      })
+      if (!response.ok) return null
+      const result = await response.json()
+      const user = result.user ?? result.data?.user
+      const id = user?.sec_uid || user?.uid
+      if (result.status_code !== 0 || typeof id !== 'string' || !id || id === '0' || !user?.nickname) return null
+      return { id, nickname: String(user.nickname).slice(0,100) }
+    } catch { return null }
+  })()`, signal)
+  if (state?.gate && state.gate.kind !== 'not-logged-in') throw new SiteChallenge(state.gate.kind, SELF_PAGE, state.gate.reason)
+  if (!state?.id) throw new MoyuError('account-unknown', '请先在抖音网页确认登录账号。')
+  return state
 }

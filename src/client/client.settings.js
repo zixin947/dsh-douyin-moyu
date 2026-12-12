@@ -4,12 +4,15 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const { createElement: h, useEffect, useRef, useState, useSyncExternalStore } = React
-    const defaults = { executablePath: '', companionDefault: true, allowInteractions: false }
+    const defaults = { executablePath: '', directDouyin: false, companionDefault: true, allowInteractions: false, allowPublishing: false }
     const zh = {
       settingsTab: '抖音摸鱼', settingsSummary: '浏览器、播放偏好与账号互动', configSection: '浏览器与播放',
       browserPath: '浏览器可执行文件', automatic: '留空自动查找 Chrome 或 Edge', pathHint: '使用绝对路径。下次浏览器操作使用新路径。',
+      directDouyin: '仅本插件直连抖音', directHint: '使用 Mac 默认网卡和该网络分配的 DNS，抖音将看到本机网络的出口地址。仅影响插件的网页、视频和官方 CLI。',
       companionDefault: '新打开的播放器跟随会话', allowInteractions: '允许大肥鱼申请账号互动',
-      interactionRisk: '点赞、收藏或评论会改变你的抖音账号，每次仍需在 DSH 中单独批准。',
+      interactionRisk: '点赞、收藏、评论和回复会改变账号内容。大肥鱼操作需单次批准，侧栏回复由你确认。',
+      allowPublishing: '允许视频投稿', publishRisk: '可在视频库中选择自己的文件。上传和投稿分别确认。',
+      websiteAccount: '抖音网页账号', cleanupIssue: '最近一次窗口清理异常',
       save: '保存设置', saved: '设置已保存', conflict: '保存未生效，已重新读取当前配置。请核对路径和最新值。',
       readOnly: '此处无法写入当前 DSH 配置。', busy: '处理中…', diagnostics: '运行状态', refresh: '刷新状态',
       executable: '可用浏览器', activeExecutable: '当前进程', profile: '独立 Profile', pendingProfile: '首次启动时创建',
@@ -23,8 +26,11 @@ window.__ModuleLoader__.load({
     const en = {
       settingsTab: 'Douyin', settingsSummary: 'Browser, playback and account preferences', configSection: 'Browser and playback',
       browserPath: 'Browser executable', automatic: 'Leave empty to find Chrome or Edge', pathHint: 'Use an absolute path. The next browser operation uses this path.',
+      directDouyin: 'Connect directly to Douyin in this plugin', directHint: 'Use the default Mac interface and its assigned DNS. Douyin will see your network’s public address. Applies to this plugin’s browser, video streams and official CLI only.',
       companionDefault: 'Follow the session in new players', allowInteractions: 'Allow the agent to request account actions',
-      interactionRisk: 'Likes, favorites and comments change your Douyin account. DSH asks for approval each time.',
+      interactionRisk: 'Likes, favorites, comments and replies affect your account. Confirm each action separately.',
+      allowPublishing: 'Enable video publishing', publishRisk: 'Select your own files in the library. Confirm upload and posting separately.',
+      websiteAccount: 'Website account', cleanupIssue: 'Last window cleanup issue',
       save: 'Save settings', saved: 'Settings saved', conflict: 'The settings were refreshed. Check the path and current values before saving again.',
       readOnly: 'This DSH configuration is read-only here.', busy: 'Working…', diagnostics: 'Runtime status', refresh: 'Refresh status',
       executable: 'Available browser', activeExecutable: 'Current executable', profile: 'Dedicated profile', pendingProfile: 'Created on first launch',
@@ -59,6 +65,7 @@ window.__ModuleLoader__.load({
         const [draft, setDraft] = useState(null)
         const [data, setData] = useState(null)
         const [login, setLogin] = useState(null)
+        const [accounts, setAccounts] = useState(null)
         const [feedback, setFeedback] = useState('')
         const [busy, setBusy] = useState(false)
         const active = useRef(null)
@@ -120,8 +127,16 @@ window.__ModuleLoader__.load({
         const row = (label, value) => value && h(React.Fragment, null, h('dt', null, t(label)), h('dd', null, value))
         const checkLogin = async signal => {
           setLogin(null)
+          setAccounts(null)
           const value = await call('auth/status', {}, signal)
           setLogin(t(value.status) + (value.user?.nickname ? ' · ' + value.user.nickname : ''))
+          await refresh(signal)
+        }
+        const checkAccounts = async signal => {
+          setAccounts(null)
+          const result = await call('account/status', {}, signal)
+          signal.throwIfAborted()
+          setAccounts(result)
           await refresh(signal)
         }
         const verify = finish => run(async signal => {
@@ -139,7 +154,9 @@ window.__ModuleLoader__.load({
           h('fieldset', { disabled: !editable }, h('legend', null, t('configSection')),
             h('label', { className: 'dmy-path' }, t('browserPath'), h('input', { type: 'text', name: 'executablePath',
               value: values.executablePath, placeholder: t('automatic'), onChange: e => patch('executablePath', e.target.value) })),
-            h('small', null, t('pathHint')), toggle('companionDefault'), toggle('allowInteractions', 'interactionRisk'),
+            h('small', null, t('pathHint')), data?.directAvailable && toggle('directDouyin', 'directHint'),
+            toggle('companionDefault'), toggle('allowInteractions', 'interactionRisk'),
+            toggle('allowPublishing', 'publishRisk'),
             actions('save', save, !ops.length || !editable)),
           !state?.writable && h('small', null, t(state?.status === 'loading' ? 'busy' : 'readOnly')),
           h('section', null, h('h3', null, t('diagnostics')),
@@ -147,8 +164,11 @@ window.__ModuleLoader__.load({
               row('activeExecutable', data?.activeExecutable),
               row('profile', data?.profilePath && data.profilePath + (data.profileExists ? '' : ' · ' + t('pendingProfile'))),
               row('lastDisconnect', data?.lastDisconnect && new Date(data.lastDisconnect).toLocaleString()),
-              row('privacyKey', (key || t('noKey')) + ' · ' + t(conceal ? 'concealed' : 'revealed')), row('cliAuth', login)),
-            h('div', { className: 'dmy-buttons' }, actions('refresh', () => run(refresh)), actions('authDiagnostic', () => run(checkLogin))),
+              row('cleanupIssue', data?.lastCleanupIssue),
+              row('privacyKey', (key || t('noKey')) + ' · ' + t(conceal ? 'concealed' : 'revealed')), row('cliAuth', accounts?.cli || login),
+              row('websiteAccount', accounts?.website)),
+            h('div', { className: 'dmy-buttons' }, actions('refresh', () => run(refresh)), actions('authDiagnostic', () => run(checkLogin)),
+              actions('accountPair', () => run(checkAccounts))),
             data?.verification && h(React.Fragment, null,
               h('small', null, verificationReason(t, data.verification.reason)),
               h('div', { className: 'dmy-buttons' }, data.verification.opened && actions('verifyFinish', () => verify(true)),

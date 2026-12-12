@@ -3,6 +3,7 @@ import { captureFrames } from './frames.js'
 import { WatchHistory, sessionKey, viewKey } from './history.js'
 import { SidebarPush } from './sidebar.js'
 import { MoyuError } from './errors.js'
+import { SharedReads } from './reads.js'
 
 export function limitOf(value, max, fallback = 20, min = 1) {
   if (value === undefined) return fallback
@@ -26,9 +27,10 @@ function issue(part, error) {
     message: error instanceof MoyuError ? error.message : '暂时无法取得这项内容。' }
 }
 
-export function createLibrary({ withPage, comments: readComments, media, dir, history = new WatchHistory(dir), pushes = new SidebarPush(),
+export function createLibrary({ withPage, comments: readComments, cli, media, dir, history = new WatchHistory(dir), pushes = new SidebarPush(),
   readers = { getFeed, searchVideos, videoDetail, captureFrames } }) {
   const clips = new Map()
+  const refreshes = new SharedReads()
   function remember(items) {
     media.remember(items)
     for (const clip of items) {
@@ -47,49 +49,58 @@ export function createLibrary({ withPage, comments: readComments, media, dir, hi
     remember([clip])
     return clip
   }
-  function cardWithoutMedia(id) {
-    const known = clips.get(id)
-    return known && !known.clip.videoUrl && !known.checkedMedia && Date.now() - known.time < 15 * 60_000 ? known : null
-  }
-  async function mediaAddress(id, signal) {
+  async function mediaAddress(id, signal, refresh = false) {
     idOf(id)
-    if (cardWithoutMedia(id)) {
-      // A rendered recommendation can link to a video before its CDN source is
-      // loaded. Look up only the selected, already observed card on its own page.
-      await withPage(signal, async (page, active) => {
-        const current = cardWithoutMedia(id)
-        if (!current) return
-        const full = await readers.videoDetail(page, id, active)
-        active.throwIfAborted()
-        if (full?.awemeId !== id) throw new MoyuError('video-unavailable', '官网未提供指定视频。')
-        if (full.videoUrl) remember([{ ...current.clip, videoUrl: full.videoUrl, coverUrl: full.coverUrl || current.clip.coverUrl }])
-        else current.checkedMedia = true
-      }, { activeInHeadless: true })
+    if (typeof refresh !== 'boolean') throw new MoyuError('invalid-input', '刷新选项无效。')
+    const known = clips.get(id)
+    if (!known) throw new MoyuError('media-unavailable', '请重新打开列表中的视频。')
+    if (!refresh && known.clip.videoUrl) {
+      try { return await media.address(id) }
+      catch (error) { if (error.code !== 'media-unavailable') throw error }
     }
-    return media.address(id)
+    return refreshes.read(id, signal, async active => {
+      const full = await withPage(active, (page, controller) => readers.videoDetail(page, id, controller), { activeInHeadless: true })
+      active.throwIfAborted()
+      if (full?.awemeId !== id || !full.videoUrl) throw new MoyuError('media-unavailable', '官网未提供这条视频的可用播放地址。')
+      if (clips.get(id) === known || !clips.get(id)?.clip.videoUrl) {
+        remember([{ ...known.clip, ...full, title: full.title || known.clip.title, desc: full.desc || known.clip.desc,
+          author: full.author?.nickname ? full.author : known.clip.author, coverUrl: full.coverUrl || known.clip.coverUrl }])
+      }
+      return media.address(id)
+    })
   }
-  async function inspect(id, frameCount, signal) {
+  async function inspect(id, frameCount, signal, positionMs) {
     const count = limitOf(frameCount, 3, 3, 0)
+    if (positionMs !== undefined && (!Number.isSafeInteger(positionMs) || positionMs < 0 || positionMs > 86400000)) {
+      throw new MoyuError('invalid-input', '片段位置必须是 0 到 86400000 之间的毫秒数。')
+    }
     const clip = await detail(id, signal)
     const issues = []
-    let comments = [], frames = []
-    try {
-      const response = await readComments(id, 8, signal)
-      comments = response.items.map(c => ({ ...c, text: c.text.slice(0, 400) }))
-    } catch (error) {
-      signal.throwIfAborted()
-      if (error.code === 'verification-required') throw error
-      issues.push(issue('comments', error))
+    async function optional(part, read, fallback) {
+      try { return await read() } catch (error) {
+        signal.throwIfAborted()
+        if (error.code === 'verification-required') throw error
+        issues.push(issue(part, error))
+        return fallback
+      }
     }
-    if (count) {
-      try {
-        media.remember([clip])
+    const [comments, frames, transcript] = await Promise.all([
+      optional('comments', async () => {
+        const response = await readComments(id, 32, signal)
+        return response.items.slice(0, 8).map(c => ({ ...c, text: c.text.slice(0, 400) }))
+      }, []),
+      optional('frames', async () => {
+        if (!count) return []
+        await mediaAddress(id, signal)
         const frameUrl = await media.framePage(id)
-        frames = await withPage(signal, (p, s) => readers.captureFrames(p, frameUrl, count, s), { decodeVideo: true })
-        if (frames.length < count) issues.push({ part: 'frames', code: 'partial', message: '仅取得部分采样画面。' })
-      } catch (error) { signal.throwIfAborted(); issues.push(issue('frames', error)) }
-    }
-    return { video: publicClip(clip), comments, frames, issues }
+        const rows = await withPage(signal, (p, s) => readers.captureFrames(p, frameUrl, count, s, positionMs), { decodeVideo: true })
+        if (rows.length < count) issues.push({ part: 'frames', code: 'partial', message: '仅取得部分采样画面。' })
+        return rows
+      }, []),
+      positionMs === undefined ? null : optional('text', () => cli.videoText(id, signal), null),
+    ])
+    return { video: publicClip(clip), comments, frames, issues, ...(positionMs === undefined ? {} : { positionMs }),
+      ...(transcript ? { transcript } : {}) }
   }
   return {
     history, pushes, inspect, mediaAddress,
@@ -112,6 +123,24 @@ export function createLibrary({ withPage, comments: readComments, media, dir, hi
       remember(result.items)
       return { items: result.items.map(publicClip) }
     },
+    async catalog(options, signal) {
+      let result
+      try { result = await cli.catalog(options, signal) }
+      catch (error) {
+        signal.throwIfAborted()
+        if (options.source !== 'search' || options.cursor != null || options.sort || options.days ||
+            ['invalid-input', 'verification-required'].includes(error.code)) throw error
+        const matches = await this.search(options.keyword, options.limit, signal)
+        return { ...matches, source: 'website' }
+      }
+      signal.throwIfAborted()
+      for (const item of result.items) {
+        const known = clips.get(item.awemeId)
+        if (known?.clip.videoUrl && !item.videoUrl) continue
+        remember([item])
+      }
+      return { ...result, source: 'cli', items: result.items.map(publicClip) }
+    },
     async push(session, id, reason, signal) {
       sessionKey(session)
       if (reason !== undefined && (typeof reason !== 'string' || reason.length > 200)) throw new MoyuError('invalid-input', '推荐理由最多 200 字。')
@@ -119,13 +148,18 @@ export function createLibrary({ withPage, comments: readComments, media, dir, hi
       media.remember([clip])
       return pushes.publish(session, publicClip(clip), reason)
     },
-    async recordWatch(session, view, id, signal) {
-      sessionKey(session); viewKey(view)
-      return history.record(session, view, await detail(id, signal), 'watch')
+    async resume(session, view, signal) {
+      const { awemeId, positionMs } = await history.resume(session, view)
+      return { ...publicClip(await detail(awemeId, signal)), positionMs }
     },
-    async prepare(session, view, id, signal) {
+    async recordWatch(session, view, id, signal, positionMs, revision) {
       sessionKey(session); viewKey(view)
-      const observed = await inspect(id, 3, signal)
+      const clip = clips.get(idOf(id))?.clip ?? await detail(id, signal)
+      return history.record(session, view, clip, 'watch', positionMs, revision)
+    },
+    async prepare(session, view, id, signal, positionMs) {
+      sessionKey(session); viewKey(view)
+      const observed = await inspect(id, 3, signal, positionMs)
       signal.throwIfAborted()
       try {
         await history.record(session, view, observed.video, 'inspect')
@@ -137,6 +171,6 @@ export function createLibrary({ withPage, comments: readComments, media, dir, hi
         return { ...observed, canSaveReview: false }
       }
     },
-    async dispose() { pushes.dispose(); clips.clear(); await history.dispose() },
+    async dispose() { refreshes.clear(); pushes.dispose(); clips.clear(); await history.dispose() },
   }
 }
